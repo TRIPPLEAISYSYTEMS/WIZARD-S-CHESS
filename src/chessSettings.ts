@@ -1,5 +1,7 @@
+import type { VoiceEngineMode } from './soundFX';
+
 export type PieceFinish = 'stone' | 'marble' | 'metallic';
-export type GraphicsQuality = 'high' | 'balanced' | 'performance';
+export type GraphicsQuality = 'high' | 'balanced' | 'performance' | 'battery_saver';
 export type DuelCameraMode = 'cinematic' | 'subtle' | 'off';
 
 export interface AILevelConfig {
@@ -39,12 +41,17 @@ export interface ThemePreset {
 
 export interface WizardChessSettings {
   aiLevelId: number;
+  aiMoveDelayMs: number;
   themePresetId: string;
   colors: ThemeColors;
   graphicsQuality: GraphicsQuality;
   soundEnabled: boolean;
   pieceVoicesEnabled: boolean;
+  voiceEngine: VoiceEngineMode;
+  voiceDucking: boolean;
   duelCameraMode: DuelCameraMode;
+  kingFallDramatic: boolean;
+  confirmBeforeBlunder: boolean;
 }
 
 export const AI_LEVELS: AILevelConfig[] = [
@@ -293,12 +300,17 @@ export const THEME_PRESETS: ThemePreset[] = [
 
 export const DEFAULT_SETTINGS: WizardChessSettings = {
   aiLevelId: 5,
+  aiMoveDelayMs: 550,
   themePresetId: 'gothic-sanctum',
   colors: { ...THEME_PRESETS[0].colors },
   graphicsQuality: 'high',
   soundEnabled: true,
   pieceVoicesEnabled: true,
+  voiceEngine: 'auto',
+  voiceDucking: true,
   duelCameraMode: 'cinematic',
+  kingFallDramatic: true,
+  confirmBeforeBlunder: true,
 };
 
 const STORAGE_KEY = 'wizard_chess_settings_v1';
@@ -315,24 +327,34 @@ export function loadWizardSettings(): WizardChessSettings {
     const aiLevel = getAILevelById(Number(parsed.aiLevelId) || DEFAULT_SETTINGS.aiLevelId);
     const preset = THEME_PRESETS.find((p) => p.id === parsed.themePresetId);
     const baseColors = preset ? preset.colors : DEFAULT_SETTINGS.colors;
+    const rawDelay = typeof parsed.aiMoveDelayMs === 'number' ? parsed.aiMoveDelayMs : DEFAULT_SETTINGS.aiMoveDelayMs;
 
     return {
       aiLevelId: aiLevel.id,
+      aiMoveDelayMs: Math.max(0, Math.min(2000, Math.round(rawDelay))),
       themePresetId: parsed.themePresetId || DEFAULT_SETTINGS.themePresetId,
       colors: {
         ...baseColors,
         ...(parsed.colors || {}),
       },
       graphicsQuality:
-        parsed.graphicsQuality === 'performance' || parsed.graphicsQuality === 'balanced'
+        parsed.graphicsQuality === 'performance' ||
+        parsed.graphicsQuality === 'balanced' ||
+        parsed.graphicsQuality === 'battery_saver'
           ? parsed.graphicsQuality
           : 'high',
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       pieceVoicesEnabled: typeof parsed.pieceVoicesEnabled === 'boolean' ? parsed.pieceVoicesEnabled : true,
+      voiceEngine:
+        parsed.voiceEngine === 'neural' || parsed.voiceEngine === 'device' ? parsed.voiceEngine : 'auto',
+      voiceDucking: typeof parsed.voiceDucking === 'boolean' ? parsed.voiceDucking : true,
       duelCameraMode:
         parsed.duelCameraMode === 'subtle' || parsed.duelCameraMode === 'off'
           ? parsed.duelCameraMode
           : 'cinematic',
+      kingFallDramatic: typeof parsed.kingFallDramatic === 'boolean' ? parsed.kingFallDramatic : true,
+      confirmBeforeBlunder:
+        typeof parsed.confirmBeforeBlunder === 'boolean' ? parsed.confirmBeforeBlunder : true,
     };
   } catch {
     return { ...DEFAULT_SETTINGS, colors: { ...DEFAULT_SETTINGS.colors } };

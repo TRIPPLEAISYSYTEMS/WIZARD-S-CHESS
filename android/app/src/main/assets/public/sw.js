@@ -67,7 +67,7 @@ if (!self.define) {
     });
   };
 }
-define(['./workbox-f1065c73'], (function (workbox) { 'use strict';
+define(['./workbox-fdf26176'], (function (workbox) { 'use strict';
 
   self.skipWaiting();
   workbox.clientsClaim();
@@ -90,7 +90,7 @@ define(['./workbox-f1065c73'], (function (workbox) { 'use strict';
     "revision": "f9d7f45629eeb6356d2d86d40c67b241"
   }, {
     "url": "index.html",
-    "revision": "7be3b394cac8eab6644cc9f00a1c2a2c"
+    "revision": "f07bf0269e26cf29afe1dda6bfa51b42"
   }, {
     "url": "icon.svg",
     "revision": "4dffde3599d2a1f6938aa534b276e7ae"
@@ -98,10 +98,10 @@ define(['./workbox-f1065c73'], (function (workbox) { 'use strict';
     "url": "apple-touch-icon.png",
     "revision": "57f5109f7234178981341e9045be4cdb"
   }, {
-    "url": "assets/index-CgNOMMGq.css",
+    "url": "assets/index-DtB5cqlD.css",
     "revision": null
   }, {
-    "url": "assets/index-C8mqCOlG.js",
+    "url": "assets/index-CdSadVr-.js",
     "revision": null
   }, {
     "url": "assets/glb/rook_white.glb.gz.b64",
@@ -144,7 +144,10 @@ define(['./workbox-f1065c73'], (function (workbox) { 'use strict';
     "revision": "412754c61198bd71e7ca951ac3c0cd51"
   }], {});
   workbox.cleanupOutdatedCaches();
-  workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html")));
+  workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
+    denylist: [/^\/api\//]
+  }));
+  workbox.registerRoute(/^\/api\/.*/i, new workbox.NetworkOnly(), 'GET');
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.StaleWhileRevalidate({
     "cacheName": "google-fonts-stylesheets",
     plugins: [new workbox.ExpirationPlugin({

@@ -1,10 +1,18 @@
 export type ChessPieceType = 'pawn' | 'knight' | 'bishop' | 'rook' | 'queen' | 'king';
 export type DialogueMood = 'fear' | 'beg' | 'taunt' | 'cheer';
+export type GeminiVoiceName = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
 
 export interface PieceVoiceProfile {
   title: string;
+  geminiVoice: GeminiVoiceName;
+  blackGeminiVoice: GeminiVoiceName;
+  whiteStyle: string;
+  blackStyle: string;
+  voiceMatchHints: string[];
   pitch: number;
   rate: number;
+  timberHz: number;
+  characterLabel: string;
 }
 
 export interface PiecePhraseBank {
@@ -15,12 +23,78 @@ export interface PiecePhraseBank {
 }
 
 export const PIECE_VOICE_PROFILES: Record<ChessPieceType, PieceVoiceProfile> = {
-  pawn: { title: 'Pawn', pitch: 1.18, rate: 1.08 },
-  knight: { title: 'Knight', pitch: 0.94, rate: 1.04 },
-  bishop: { title: 'Bishop', pitch: 1.04, rate: 0.94 },
-  rook: { title: 'Rook', pitch: 0.72, rate: 0.88 },
-  queen: { title: 'Queen', pitch: 1.16, rate: 0.98 },
-  king: { title: 'King', pitch: 0.66, rate: 0.86 },
+  pawn: {
+    title: 'Pawn',
+    geminiVoice: 'Puck',
+    blackGeminiVoice: 'Puck',
+    whiteStyle: 'Young, scrappy foot-soldier grit with snappy urgency and underdog bravado',
+    blackStyle: 'Gritty, street-smart obsidian vanguard soldier, tense and defiant',
+    voiceMatchHints: ['male', 'david', 'mark', 'alex', 'fred', 'us english'],
+    pitch: 1.24,
+    rate: 1.12,
+    timberHz: 1450,
+    characterLabel: 'Scrappy Grit',
+  },
+  knight: {
+    title: 'Knight',
+    geminiVoice: 'Puck',
+    blackGeminiVoice: 'Fenrir',
+    whiteStyle: 'Quick, theatrical armored cavalier cadence, dashing and sharp-tongued',
+    blackStyle: 'Swaggering, theatrical dark cavalry lancer with reckless bravado',
+    voiceMatchHints: ['uk english male', 'daniel', 'arthur', 'oliver', 'ryan', 'guy'],
+    pitch: 0.96,
+    rate: 1.10,
+    timberHz: 1180,
+    characterLabel: 'Theatrical Cavalier',
+  },
+  bishop: {
+    title: 'Bishop',
+    geminiVoice: 'Zephyr',
+    blackGeminiVoice: 'Zephyr',
+    whiteStyle: 'Measured liturgical echo, calm solemn cathedral cleric with resonant diction',
+    blackStyle: 'Measured ominous dark-abbey zealot, hushed liturgical echo and prophecy',
+    voiceMatchHints: ['samantha', 'karen', 'moira', 'serena', 'uk', 'natural'],
+    pitch: 1.01,
+    rate: 0.89,
+    timberHz: 1320,
+    characterLabel: 'Liturgical Echo',
+  },
+  rook: {
+    title: 'Rook',
+    geminiVoice: 'Fenrir',
+    blackGeminiVoice: 'Fenrir',
+    whiteStyle: 'Heavy, gravelly stone cadence, booming fortress warden with crushing weight',
+    blackStyle: 'Colossal basalt siege-tower with slow gravelly rumble',
+    voiceMatchHints: ['george', 'grandpa', 'rishi', 'aaron', 'male', 'bass'],
+    pitch: 0.66,
+    rate: 0.82,
+    timberHz: 740,
+    characterLabel: 'Gravelly Stone',
+  },
+  queen: {
+    title: 'Queen',
+    geminiVoice: 'Kore',
+    blackGeminiVoice: 'Kore',
+    whiteStyle: 'Commanding, luminous alto-mezzo sovereign with fierce royal poise',
+    blackStyle: 'Commanding, razor-sharp obsidian empress alto with aristocratic authority',
+    voiceMatchHints: ['female', 'uk english female', 'victoria', 'kate', 'zira', 'aria'],
+    pitch: 1.08,
+    rate: 0.96,
+    timberHz: 1620,
+    characterLabel: 'Commanding Alto',
+  },
+  king: {
+    title: 'King',
+    geminiVoice: 'Charon',
+    blackGeminiVoice: 'Charon',
+    whiteStyle: 'Deep noble monarch baritone with subtle cathedral reverb and grave authority',
+    blackStyle: 'Deep iron-crowned warlord baritone with dark reverberant majesty',
+    voiceMatchHints: ['uk english male', 'daniel', 'christopher', 'roger', 'baritone', 'male'],
+    pitch: 0.61,
+    rate: 0.84,
+    timberHz: 840,
+    characterLabel: 'Deep Baritone',
+  },
 };
 
 export const PIECE_PHRASES: Record<ChessPieceType, PiecePhraseBank> = {
@@ -277,4 +351,36 @@ export function pickPiecePhrase(
 export function getPieceVoiceProfile(pieceType: string): PieceVoiceProfile {
   const normalized = (pieceType?.toLowerCase() || 'pawn') as ChessPieceType;
   return PIECE_VOICE_PROFILES[normalized] || PIECE_VOICE_PROFILES.pawn;
+}
+
+export function buildPieceSpeechConfig(
+  text: string,
+  pieceType: string,
+  mood: DialogueMood,
+  color: 'w' | 'b' = 'w'
+): { voice: GeminiVoiceName; style: string; spokenText: string } {
+  const profile = getPieceVoiceProfile(pieceType);
+  const voice = color === 'b' ? profile.blackGeminiVoice : profile.geminiVoice;
+  const personaStyle = color === 'b' ? profile.blackStyle : profile.whiteStyle;
+
+  let moodDirection = '';
+  let spokenText = text.trim();
+  if (mood === 'beg') {
+    moodDirection = 'Terrified, trembling voice cracking with desperate panic, begging frantically for mercy';
+    spokenText = `<gasp> ${spokenText}`;
+  } else if (mood === 'fear') {
+    moodDirection = 'Shaky nervous whisper, breathless dread and paranoia';
+    spokenText = `<breath> ${spokenText}`;
+  } else if (mood === 'taunt') {
+    moodDirection = 'Fierce, arrogant battlefield mockery, commanding aggressive projection';
+  } else {
+    moodDirection = 'Jubilant, roaring triumphant ally cheer bursting with pride';
+    spokenText = `<laugh> ${spokenText}`;
+  }
+
+  return {
+    voice,
+    style: `${personaStyle}; ${moodDirection}`,
+    spokenText,
+  };
 }

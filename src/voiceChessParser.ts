@@ -23,6 +23,9 @@ export type ParsedVoiceOutcome =
       action:
         | 'reset'
         | 'ai_move'
+        | 'undo'
+        | 'confirm_pending'
+        | 'cancel_pending'
         | 'side_white'
         | 'side_black'
         | 'side_toggle'
@@ -39,6 +42,12 @@ export type ParsedVoiceOutcome =
       kind: 'move';
       move: LegalVoiceMove;
       label: string;
+    }
+  | {
+      kind: 'pending_confirm';
+      move: LegalVoiceMove;
+      label: string;
+      reason: string;
     }
   | {
       kind: 'select';
@@ -157,7 +166,16 @@ export function parseVoiceCommand(
     return { kind: 'error', message: 'Did not catch a command. Try "Knight to f3" or "Queen takes Pawn".' };
   }
 
-  // 1. Direct UI / Game / Camera Commands
+  // 1. Direct UI / Game / Camera / Confirm Commands
+  if (/^(confirm|confirm move|execute move|lock it|lock in|yes|do it)$/.test(cleaned)) {
+    return { kind: 'action', action: 'confirm_pending', label: 'Confirming Move' };
+  }
+  if (/^(cancel|cancel move|abort|nevermind|never mind|no|stop move)$/.test(cleaned)) {
+    return { kind: 'action', action: 'cancel_pending', label: 'Move Cancelled' };
+  }
+  if (/\b(undo move|undo|takeback|take back|step back)\b/.test(cleaned)) {
+    return { kind: 'action', action: 'undo', label: 'Taking Back Move' };
+  }
   if (/\b(new game|reset board|restart game|reset)\b/.test(cleaned)) {
     return { kind: 'action', action: 'reset', label: 'Starting New Game' };
   }

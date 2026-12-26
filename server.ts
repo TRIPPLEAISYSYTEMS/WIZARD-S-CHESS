@@ -1,0 +1,170 @@
+import path from 'node:path';
+import express from 'express';
+import { GoogleGenAI } from '@google/genai';
+import {
+  buildPieceSpeechConfig,
+  type ChessPieceType,
+  type DialogueMood,
+} from './src/pieceDialogue.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const audioAi = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const VALID_PIECES = new Set<ChessPieceType>(['pawn', 'knight', 'bishop', 'rook', 'queen', 'king']);
+const VALID_MOODS = new Set<DialogueMood>(['fear', 'beg', 'taunt', 'cheer']);
+
+// Bounded in-memory WAV cache for recurring chess piece phrases
+const MAX_TTS_CACHE = 240;
+const ttsCache = new Map<string, { audioBase64: string; mimeType: string; voice: string }>();
+
+function cacheGet(key: string) {
+  const val = ttsCache.get(key);
+  if (!val) return null;
+  ttsCache.delete(key);
+  ttsCache.set(key, val);
+  return val;
+}
+
+function cacheSet(key: string, val: { audioBase64: string; mimeType: string; voice: string }) {
+  if (ttsCache.has(key)) ttsCache.delete(key);
+  while (ttsCache.size >= MAX_TTS_CACHE) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (!oldestKey) break;
+    ttsCache.delete(oldestKey);
+  }
+  ttsCache.set(key, val);
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/tts/status', (_req, res) => {
+    res.json({
+      available: Boolean(audioAi),
+      model: 'gemini-3.8-flash-tts',
+    });
+  });
+
+  app.post('/api/tts', async (req, res) => {
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'Neural voice service requires GEMINI_API_KEY on the server.',
+        code: 'MISSING_API_KEY',
+      });
+      return;
+    }
+
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const pieceTypeRaw = typeof req.body?.pieceType === 'string' ? req.body.pieceType.toLowerCase() : 'pawn';
+    const moodRaw = typeof req.body?.mood === 'string' ? req.body.mood.toLowerCase() : 'taunt';
+    const color = req.body?.color === 'b' ? 'b' : 'w';
+
+    if (!rawText || rawText.length > 260) {
+      res.status(400).json({ error: 'Invalid or overly long dialogue text.', code: 'BAD_INPUT' });
+      return;
+    }
+
+    const pieceType: ChessPieceType = VALID_PIECES.has(pieceTypeRaw as ChessPieceType)
+      ? (pieceTypeRaw as ChessPieceType)
+      : 'pawn';
+    const mood: DialogueMood = VALID_MOODS.has(moodRaw as DialogueMood)
+      ? (moodRaw as DialogueMood)
+      : 'taunt';
+
+    const cacheKey = `${pieceType}:${color}:${mood}:${rawText}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) {
+      res.json({ ...cached, cached: true });
+      return;
+    }
+
+    const { voice, style, spokenText } = buildPieceSpeechConfig(rawText, pieceType, mood, color);
+
+    try {
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.8-flash-tts',
+        input: [
+          {
+            type: 'text',
+            text: spokenText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({ error: 'No audio returned by TTS model.', code: 'EMPTY_AUDIO' });
+        return;
+      }
+
+      const payload = {
+        audioBase64: audio.data,
+        mimeType: audio.mime_type || 'audio/wav',
+        voice,
+      };
+      cacheSet(cacheKey, payload);
+      res.json({ ...payload, cached: false });
+    } catch (err: unknown) {
+      const errObj = err as { status?: number; message?: string };
+      const status = typeof errObj?.status === 'number' ? errObj.status : 500;
+      res.status(status).json({
+        error: errObj?.message || 'Failed to synthesize piece character voice.',
+        code: 'TTS_ERROR',
+      });
+    }
+  });
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve('dist');
+    app.use(express.static(distDir));
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Wizard Chess server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

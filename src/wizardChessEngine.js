@@ -20,6 +20,8 @@ export function initWizardChess(engineCallbacks = {}) {
     let currentSettings = loadWizardSettings();
     soundFX.setEnabled(currentSettings.soundEnabled);
     soundFX.setVoicesEnabled(currentSettings.pieceVoicesEnabled);
+    soundFX.setVoiceEngine(currentSettings.voiceEngine || 'auto');
+    soundFX.setVoiceDucking(currentSettings.voiceDucking !== false);
     // =========================================================================
     // Constants & Board Coordinates
     // =========================================================================
@@ -1053,14 +1055,26 @@ export function initWizardChess(engineCallbacks = {}) {
     }
 
     function applyGraphicsQuality(quality) {
-      const q = quality === 'performance' || quality === 'balanced' ? quality : 'high';
+      const q =
+        quality === 'performance' || quality === 'balanced' || quality === 'battery_saver'
+          ? quality
+          : 'high';
+      const isLowPower = q === 'performance' || q === 'battery_saver';
       if (!isSoftwareGl) {
-        const cap = q === 'performance' ? 1.0 : q === 'balanced' ? 1.5 : 2.0;
+        const cap = q === 'battery_saver' ? 1.0 : q === 'performance' ? 1.0 : q === 'balanced' ? 1.5 : 2.0;
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, cap));
-        renderer.shadowMap.enabled = q !== 'performance';
+        renderer.shadowMap.enabled = !isLowPower;
+      } else if (q === 'battery_saver') {
+        renderer.shadowMap.enabled = false;
       }
-      cathedralMotes.visible = q !== 'performance';
-      moteMat.opacity = q === 'high' ? 0.54 : 0.32;
+      cathedralMotes.visible = !isLowPower;
+      moteMat.opacity = q === 'high' ? 0.54 : 0.30;
+      for (const sp of brazierGlowSprites) {
+        sp.visible = q !== 'battery_saver';
+      }
+      for (const bl of brazierLights) {
+        bl.userData.baseIntensity = q === 'battery_saver' ? 3.1 : 4.35;
+      }
       renderer.shadowMap.needsUpdate = true;
     }
 
@@ -1076,9 +1090,12 @@ export function initWizardChess(engineCallbacks = {}) {
       saveWizardSettings(currentSettings);
       soundFX.setEnabled(currentSettings.soundEnabled);
       soundFX.setVoicesEnabled(currentSettings.pieceVoicesEnabled);
+      soundFX.setVoiceEngine(currentSettings.voiceEngine || 'auto');
+      soundFX.setVoiceDucking(currentSettings.voiceDucking !== false);
       applyThemeSettings(currentSettings.colors);
       applyGraphicsQuality(currentSettings.graphicsQuality);
       updateTurnUI();
+      notifyHistoryListeners();
       return currentSettings;
     }
 
@@ -1803,6 +1820,10 @@ export function initWizardChess(engineCallbacks = {}) {
     let scriptMoves = [];
     let scriptCursor = 0;
     let moveHistory = [];
+    let inspectingPly = null;
+    let liveBoardSnapshotBeforeInspect = null;
+    let pendingVoiceMove = null;
+    const fallenRubblePiles = [];
     let preMoveHighlightTask = null;
     let activeDuelSavedCam = null;
     let checkmateState = {
@@ -1813,6 +1834,114 @@ export function initWizardChess(engineCallbacks = {}) {
       kingFallAngleDeg: 0,
       phase: 'none'
     };
+
+    function clearFallenRubblePiles() {
+      while (fallenRubblePiles.length > 0) {
+        const pile = fallenRubblePiles.pop();
+        if (pile?.group) {
+          scene.remove(pile.group);
+          pile.group.traverse((child) => {
+            if (child.isMesh && child.geometry && child.geometry !== sharedShardGeo) {
+              child.geometry.dispose?.();
+            }
+          });
+        }
+      }
+    }
+
+    function buildFormattedPGN(entries) {
+      if (!Array.isArray(entries) || entries.length === 0) return '';
+      const chunks = [];
+      for (let i = 0; i < entries.length; i += 2) {
+        const moveNo = Math.floor(i / 2) + 1;
+        const wSan = entries[i]?.move?.san || '';
+        const bSan = entries[i + 1]?.move?.san || '';
+        chunks.push(bSan ? `${moveNo}. ${wSan} ${bSan}` : `${moveNo}. ${wSan}`);
+      }
+      return chunks.join(' ');
+    }
+
+    function getHistorySnapshotPayload() {
+      const moves = moveHistory.map((entry, idx) => ({
+        ply: idx + 1,
+        color: entry.move.color,
+        san: entry.move.san || `${squareToAlg(entry.move.fromR, entry.move.fromC)}-${squareToAlg(entry.move.toR, entry.move.toC)}`,
+        pieceType: entry.move.pieceType,
+        fromAlg: squareToAlg(entry.move.fromR, entry.move.fromC),
+        toAlg: squareToAlg(entry.move.toR, entry.move.toC),
+        capture: Boolean(entry.move.capture)
+      }));
+      return {
+        moves,
+        pgnText: buildFormattedPGN(moveHistory),
+        inspectingPly,
+        canUndo: !isAnimatingMove && moveHistory.length > 0 && currentSettings.aiLevelId <= 6 && gameMode === 'single',
+        pendingVoiceMove
+      };
+    }
+
+    function notifyHistoryListeners() {
+      if (typeof engineCallbacks?.onHistoryChange === 'function') {
+        engineCallbacks.onHistoryChange(getHistorySnapshotPayload());
+      }
+    }
+
+    function computeSanNotation(fromR, fromC, toR, toC, piece, isCapture, promotion = 'queen') {
+      if (piece.type === 'king' && Math.abs(toC - fromC) === 2) {
+        return toC > fromC ? 'O-O' : 'O-O-O';
+      }
+      const files = 'abcdefgh';
+      const toAlg = `${files[toC]}${8 - toR}`;
+      const fromFile = files[fromC];
+      const letterMap = { pawn: '', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q', king: 'K' };
+      const pLetter = letterMap[piece.type] || '';
+
+      let disambig = '';
+      if (piece.type !== 'pawn') {
+        const siblings = [];
+        for (let sr = 0; sr < 8; sr++) {
+          for (let sc = 0; sc < 8; sc++) {
+            if (sr === fromR && sc === fromC) continue;
+            const other = boardState[sr]?.[sc];
+            if (other && other.color === piece.color && other.type === piece.type) {
+              const leg = getLegalMovesForPiece(sr, sc);
+              if (leg.some((m) => m.r === toR && m.c === toC)) {
+                siblings.push({ r: sr, c: sc });
+              }
+            }
+          }
+        }
+        if (siblings.length > 0) {
+          const sameCol = siblings.some((s) => s.c === fromC);
+          const sameRow = siblings.some((s) => s.r === fromR);
+          if (!sameCol) disambig = fromFile;
+          else if (!sameRow) disambig = String(8 - fromR);
+          else disambig = `${fromFile}${8 - fromR}`;
+        }
+      } else if (isCapture) {
+        disambig = fromFile;
+      }
+
+      const promoSuffix = piece.type === 'pawn' && (toR === 0 || toR === 7)
+        ? `=${(letterMap[promotion] || 'Q')}`
+        : '';
+
+      // Temporarily test post-move board state for + / #
+      const savedDest = boardState[toR][toC];
+      boardState[toR][toC] = piece;
+      boardState[fromR][fromC] = null;
+      const oppColor = piece.color === 'w' ? 'b' : 'w';
+      const inCheck = isKingInCheck(oppColor, boardState);
+      let checkSuffix = '';
+      if (inCheck) {
+        const oppMoves = getAllLegalMoves(oppColor);
+        checkSuffix = oppMoves.length === 0 ? '#' : '+';
+      }
+      boardState[fromR][fromC] = piece;
+      boardState[toR][toC] = savedDest;
+
+      return `${pLetter}${disambig}${isCapture ? 'x' : ''}${toAlg}${promoSuffix}${checkSuffix}`;
+    }
 
     function clearCheckmateSequence() {
       checkmateState.active = false;
@@ -1855,6 +1984,7 @@ export function initWizardChess(engineCallbacks = {}) {
         if (d.mesh) scene.remove(d.mesh);
       }
       shatterDebris.length = 0;
+      clearFallenRubblePiles();
       impactFlashLight.intensity = 0;
       impactFlashLight.visible = false;
       if (activeDuelSavedCam) {
@@ -1907,9 +2037,17 @@ export function initWizardChess(engineCallbacks = {}) {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      inspectingPly = null;
+      liveBoardSnapshotBeforeInspect = null;
+      pendingVoiceMove = null;
       preMoveHighlightTask = null;
       activeMoveTweens.length = 0;
       clearCheckmateSequence();
+      for (const d of shatterDebris) {
+        if (d.mesh) scene.remove(d.mesh);
+      }
+      shatterDebris.length = 0;
+      clearFallenRubblePiles();
       if (activeDuelSavedCam) {
         camera.position.copy(activeDuelSavedCam.pos);
         orbitControls.target.copy(activeDuelSavedCam.target);
@@ -1950,6 +2088,7 @@ export function initWizardChess(engineCallbacks = {}) {
       renderer.shadowMap.needsUpdate = true;
       updateTurnUI();
       if (typeof updateScriptBarUI === 'function') updateScriptBarUI();
+      notifyHistoryListeners();
       maybeScheduleAIMove();
     }
 
@@ -2271,8 +2410,63 @@ export function initWizardChess(engineCallbacks = {}) {
     function clearSquareHighlights() {
       restoreThreatenedPieceRestingPoses();
       while (squareHighlightsGroup.children.length > 0) {
-        squareHighlightsGroup.remove(squareHighlightsGroup.children[0]);
+        const ch = squareHighlightsGroup.children[0];
+        squareHighlightsGroup.remove(ch);
+        ch.geometry?.dispose?.();
+        ch.material?.dispose?.();
       }
+    }
+
+    function createThreatArcMesh(fromPos, toPos, attackerType, targetPiece = null) {
+      const attackerH = PIECE_HEIGHTS[attackerType] || 0.44;
+      const start = new THREE.Vector3(fromPos.x, BOARD_SURFACE_Y + attackerH * 0.65, fromPos.z);
+      const end = new THREE.Vector3(toPos.x, BOARD_SURFACE_Y + 0.14, toPos.z);
+      const dist = start.distanceTo(end);
+      const mid = new THREE.Vector3(
+        (start.x + end.x) * 0.5,
+        BOARD_SURFACE_Y + Math.max(attackerH + 0.14, 0.34 + dist * 0.24),
+        (start.z + end.z) * 0.5
+      );
+      const curve = new THREE.QuadraticBezierCurve3(start, mid, end);
+      const arcGeo = new THREE.TubeGeometry(curve, 18, 0.0085, 6, false);
+      const arcMat = new THREE.MeshBasicMaterial({
+        color: 0xf43f5e,
+        transparent: true,
+        opacity: 0.58,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const arcMesh = new THREE.Mesh(arcGeo, arcMat);
+      arcMesh.userData = { isThreatArc: true, targetPiece, baseOpacity: 0.58 };
+      squareHighlightsGroup.add(arcMesh);
+      return arcMesh;
+    }
+
+    function showPendingMoveHighlight(move) {
+      clearSquareHighlights();
+      const fromPos = boardToWorld(move.fromR, move.fromC);
+      const toPos = boardToWorld(move.toR, move.toC);
+
+      const selGeo = new THREE.RingGeometry(0.115, 0.155, 32);
+      selGeo.rotateX(-Math.PI / 2);
+      const selMat = new THREE.MeshBasicMaterial({ color: 0xf5d76e, side: THREE.DoubleSide });
+      const selMesh = new THREE.Mesh(selGeo, selMat);
+      selMesh.position.set(fromPos.x, BOARD_SURFACE_Y + 0.01, fromPos.z);
+      squareHighlightsGroup.add(selMesh);
+
+      const dstGeo = new THREE.RingGeometry(0.12, 0.165, 32);
+      dstGeo.rotateX(-Math.PI / 2);
+      const dstMat = new THREE.MeshBasicMaterial({ color: move.capture ? 0xf43f5e : 0xf59e0b, side: THREE.DoubleSide });
+      const dstMesh = new THREE.Mesh(dstGeo, dstMat);
+      dstMesh.position.set(toPos.x, BOARD_SURFACE_Y + 0.013, toPos.z);
+      squareHighlightsGroup.add(dstMesh);
+
+      const victim = boardState[move.toR]?.[move.toC] || null;
+      if (victim && victim.mesh) {
+        threatenedTargets.add(victim);
+        hoveredThreatPiece = victim;
+      }
+      createThreatArcMesh(fromPos, toPos, move.pieceType || 'pawn', victim);
     }
 
     function showSquareHighlights(r, c, moves) {
@@ -2306,6 +2500,9 @@ export function initWizardChess(engineCallbacks = {}) {
               const vdx = attacker.mesh.position.x - victim.mesh.position.x;
               const vdz = attacker.mesh.position.z - victim.mesh.position.z;
               victim.mesh.rotation.y = Math.atan2(vdx, vdz);
+              if (currentSettings.graphicsQuality !== 'battery_saver') {
+                createThreatArcMesh(selPos, pos, attacker.type, victim);
+              }
             }
             const val = PIECE_VALUES[victim.type] || 100;
             if (val > scariestVal) {
@@ -2423,18 +2620,40 @@ export function initWizardChess(engineCallbacks = {}) {
       });
     }
 
+    function downgradeRubblePileToSimpleLOD(pile) {
+      if (!pile || pile.simplified) return;
+      pile.simplified = true;
+      const children = [...pile.group.children];
+      // Keep only 3 flat resting stone chips per older capture for smooth 60 FPS on mid-range Android GPUs
+      for (let i = 3; i < children.length; i++) {
+        pile.group.remove(children[i]);
+      }
+    }
+
     function spawnFallenStoneCrumble(basePos, fallDirX, fallDirZ, color, pieceHeight = 0.46) {
       const mat = color === 'w' ? whitePieceMat : blackPieceMat;
-      const dustColor = color === 'w' ? 0xdcd4c6 : 0x5c6270;
-      const dustMat = new THREE.MeshBasicMaterial({
-        color: dustColor,
-        transparent: true,
-        opacity: 0.42,
-        depthWrite: false
-      });
+      const q = currentSettings.graphicsQuality || 'high';
+      const isLowPower = q === 'performance' || q === 'battery_saver';
+
+      // Collapse LOD: downgrade older resting rubble piles and keep max 6 persistent rubble markers
+      for (let i = 0; i < fallenRubblePiles.length; i++) {
+        if (i <= fallenRubblePiles.length - 2 || isLowPower) {
+          downgradeRubblePileToSimpleLOD(fallenRubblePiles[i]);
+        }
+      }
+      while (fallenRubblePiles.length >= (isLowPower ? 3 : 6)) {
+        const oldest = fallenRubblePiles.shift();
+        if (oldest?.group) scene.remove(oldest.group);
+      }
+
+      // Cap active flying debris shards to maintain smooth frame times during rapid captures
+      while (shatterDebris.length > (isLowPower ? 32 : 84)) {
+        const oldShard = shatterDebris.shift();
+        if (oldShard?.mesh) scene.remove(oldShard.mesh);
+      }
 
       // Distribute stone chunks & rubble along the fallen soldier's prone body on the board
-      const chunkCount = currentSettings.graphicsQuality === 'performance' ? 22 : 38;
+      const chunkCount = q === 'battery_saver' ? 10 : q === 'performance' ? 18 : 34;
       for (let i = 0; i < chunkCount; i++) {
         const alongBody = Math.random() * Math.min(0.42, pieceHeight * 0.86);
         const lateral = (Math.random() - 0.5) * 0.14;
@@ -2448,7 +2667,7 @@ export function initWizardChess(engineCallbacks = {}) {
           BOARD_SURFACE_Y + 0.035 + Math.random() * 0.075,
           basePos.z + fallDirZ * alongBody + perpZ * lateral
         );
-        frag.castShadow = currentSettings.graphicsQuality !== 'performance';
+        frag.castShadow = !isLowPower;
         scene.add(frag);
         shatterDebris.push({
           mesh: frag,
@@ -2463,38 +2682,67 @@ export function initWizardChess(engineCallbacks = {}) {
             Math.random() * 10,
             Math.random() * 10
           ),
-          life: 1.9 + Math.random() * 0.5
+          life: (isLowPower ? 1.15 : 1.8) + Math.random() * 0.4
         });
       }
 
-      // Soft rising stone-dust puffs along the crumbling statue
-      const dustCount = currentSettings.graphicsQuality === 'performance' ? 6 : 12;
-      for (let i = 0; i < dustCount; i++) {
-        const alongBody = Math.random() * 0.36;
-        const puff = new THREE.Mesh(sharedDustGeo, dustMat);
-        const pScale = 0.045 + Math.random() * 0.055;
-        puff.scale.setScalar(pScale);
-        puff.position.set(
-          basePos.x + fallDirX * alongBody + (Math.random() - 0.5) * 0.14,
-          BOARD_SURFACE_Y + 0.05 + Math.random() * 0.06,
-          basePos.z + fallDirZ * alongBody + (Math.random() - 0.5) * 0.14
+      // Persistent low-poly stone rubble pile LOD left neatly around the edge of the fallen square
+      const rubbleGroup = new THREE.Group();
+      const rubbleCount = isLowPower ? 3 : 7;
+      for (let i = 0; i < rubbleCount; i++) {
+        const ang = (i / rubbleCount) * Math.PI * 2 + Math.random() * 0.5;
+        const rad = 0.07 + Math.random() * 0.07;
+        const rSz = 0.012 + Math.random() * 0.014;
+        const chip = new THREE.Mesh(sharedShardGeo, mat);
+        chip.scale.set(rSz * 1.2, rSz * 0.55, rSz);
+        chip.position.set(
+          basePos.x + Math.cos(ang) * rad,
+          BOARD_SURFACE_Y + 0.008,
+          basePos.z + Math.sin(ang) * rad
         );
-        scene.add(puff);
-        activeVisualFX.push({
-          type: 'dust',
-          mesh: puff,
-          age: 0,
-          duration: 0.75 + Math.random() * 0.3,
-          baseScale: pScale,
-          vel: new THREE.Vector3(
-            (Math.random() - 0.5) * 0.25,
-            0.22 + Math.random() * 0.24,
-            (Math.random() - 0.5) * 0.25
-          )
+        chip.rotation.set(Math.random(), Math.random() * Math.PI, Math.random());
+        rubbleGroup.add(chip);
+      }
+      scene.add(rubbleGroup);
+      fallenRubblePiles.push({ group: rubbleGroup, simplified: isLowPower });
+
+      // Soft rising stone-dust puffs along the crumbling statue (skipped in battery_saver)
+      if (q !== 'battery_saver') {
+        const dustColor = color === 'w' ? 0xdcd4c6 : 0x5c6270;
+        const dustMat = new THREE.MeshBasicMaterial({
+          color: dustColor,
+          transparent: true,
+          opacity: 0.42,
+          depthWrite: false
         });
+        const dustCount = q === 'performance' ? 4 : 10;
+        for (let i = 0; i < dustCount; i++) {
+          const alongBody = Math.random() * 0.36;
+          const puff = new THREE.Mesh(sharedDustGeo, dustMat);
+          const pScale = 0.045 + Math.random() * 0.055;
+          puff.scale.setScalar(pScale);
+          puff.position.set(
+            basePos.x + fallDirX * alongBody + (Math.random() - 0.5) * 0.14,
+            BOARD_SURFACE_Y + 0.05 + Math.random() * 0.06,
+            basePos.z + fallDirZ * alongBody + (Math.random() - 0.5) * 0.14
+          );
+          scene.add(puff);
+          activeVisualFX.push({
+            type: 'dust',
+            mesh: puff,
+            age: 0,
+            duration: 0.72 + Math.random() * 0.28,
+            baseScale: pScale,
+            vel: new THREE.Vector3(
+              (Math.random() - 0.5) * 0.25,
+              0.22 + Math.random() * 0.24,
+              (Math.random() - 0.5) * 0.25
+            )
+          });
+        }
       }
       impactFlashLight.position.set(basePos.x + fallDirX * 0.15, BOARD_SURFACE_Y + 0.28, basePos.z + fallDirZ * 0.15);
-      impactFlashLight.intensity = 4.2;
+      impactFlashLight.intensity = q === 'battery_saver' ? 2.0 : 4.2;
     }
 
     function spawnStoneShatter(worldPos, color) {
@@ -2574,11 +2822,17 @@ export function initWizardChess(engineCallbacks = {}) {
         }
       }
 
+      if (inspectingPly !== null) {
+        return false;
+      }
+      pendingVoiceMove = null;
       if (preMoveHighlightTask) {
         preMoveHighlightTask = null;
       }
 
-      // Save board state snapshot (including pre-move scriptCursor & scriptDeviated) so Left Arrow / [ can step backward & re-record
+      const san = computeSanNotation(fromR, fromC, toR, toC, piece, Boolean(targetOnDest), options.promotion || 'queen');
+
+      // Save board state snapshot & SAN so Takeback / Tap-to-Inspect / PGN stay accurate
       moveHistory.push({
         snapshot: captureBoardSnapshot(),
         move: {
@@ -2588,10 +2842,12 @@ export function initWizardChess(engineCallbacks = {}) {
           fromC,
           toR,
           toC,
+          san,
           capture: Boolean(targetOnDest),
           promotion: options.promotion || 'queen'
         }
       });
+      notifyHistoryListeners();
 
       // Advance scriptCursor if executing a scripted move or a manual move matching the script;
       // otherwise mark scriptDeviated = true and exit scriptedGameActive so the user takes over cleanly
@@ -2671,7 +2927,7 @@ export function initWizardChess(engineCallbacks = {}) {
           awayDirX: dirX,
           awayDirZ: dirZ
         });
-        soundFX.playFearScream(captured.type);
+        soundFX.playFearScream(captured.type, captured.color);
         triggerPieceDialogue(
           captured,
           'beg',
@@ -3059,6 +3315,7 @@ export function initWizardChess(engineCallbacks = {}) {
         currentTurn = currentTurn === 'w' ? 'b' : 'w';
         isAnimatingMove = false;
         updateTurnUI();
+        notifyHistoryListeners();
         maybeScheduleAIMove();
       }
 
@@ -3410,11 +3667,12 @@ export function initWizardChess(engineCallbacks = {}) {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
-      if (gameOver || isAnimatingMove || preMoveHighlightTask) return;
+      if (gameOver || isAnimatingMove || preMoveHighlightTask || inspectingPly !== null) return;
       if (scriptedGameActive) return;
       if (gameMode !== 'single' || !aiAutoPlay) return;
 
       const aiColor = playerColor === 'w' ? 'b' : 'w';
+      const delayMs = Math.max(0, Math.min(2000, Number(currentSettings.aiMoveDelayMs ?? 550)));
       if (currentTurn === aiColor) {
         aiTimer = setTimeout(() => {
           aiTimer = null;
@@ -3423,11 +3681,12 @@ export function initWizardChess(engineCallbacks = {}) {
             gameMode === 'single' &&
             currentTurn === aiColor &&
             !isAnimatingMove &&
-            !gameOver
+            !gameOver &&
+            inspectingPly === null
           ) {
             triggerAIMoveNow();
           }
-        }, 540);
+        }, delayMs);
       }
     }
 
@@ -3805,6 +4064,9 @@ export function initWizardChess(engineCallbacks = {}) {
     }
 
     function stepScriptBackward() {
+      if (inspectingPly !== null) {
+        exitHistoryInspect();
+      }
       if (preMoveHighlightTask) {
         preMoveHighlightTask = null;
         clearSquareHighlights();
@@ -3820,6 +4082,75 @@ export function initWizardChess(engineCallbacks = {}) {
 
       const lastEntry = moveHistory.pop();
       restoreBoardSnapshot(lastEntry.snapshot);
+      notifyHistoryListeners();
+      return true;
+    }
+
+    function undoLastPlayerTurn() {
+      if (isAnimatingMove || gameMode !== 'single') return { ok: false, reason: 'Cannot undo during animation.' };
+      if (currentSettings.aiLevelId > 6) {
+        return { ok: false, reason: 'Takeback is only enabled in Casual tiers (Beginner to Knight).' };
+      }
+      if (inspectingPly !== null) {
+        exitHistoryInspect();
+      }
+      if (moveHistory.length === 0) {
+        return { ok: false, reason: 'No moves to take back.' };
+      }
+      // If AI already replied, step back both AI move and the player's preceding move
+      const last = moveHistory[moveHistory.length - 1];
+      if (last?.move?.color !== playerColor && moveHistory.length >= 2) {
+        moveHistory.pop();
+        const playerPrev = moveHistory.pop();
+        restoreBoardSnapshot(playerPrev.snapshot);
+      } else {
+        const entry = moveHistory.pop();
+        restoreBoardSnapshot(entry.snapshot);
+      }
+      pendingVoiceMove = null;
+      notifyHistoryListeners();
+      return { ok: true };
+    }
+
+    function inspectHistoryPly(plyNum) {
+      if (isAnimatingMove || moveHistory.length === 0) return false;
+      const targetPly = Math.max(0, Math.min(moveHistory.length, Number(plyNum)));
+      if (targetPly === moveHistory.length) {
+        return exitHistoryInspect();
+      }
+      if (inspectingPly === null) {
+        liveBoardSnapshotBeforeInspect = captureBoardSnapshot();
+      }
+      inspectingPly = targetPly;
+      const snap = moveHistory[targetPly]?.snapshot;
+      if (snap) {
+        restoreBoardSnapshot(snap);
+        const mv = moveHistory[targetPly - 1]?.move;
+        if (mv) {
+          showPendingMoveHighlight({
+            fromR: mv.fromR,
+            fromC: mv.fromC,
+            toR: mv.toR,
+            toC: mv.toC,
+            capture: mv.capture,
+            pieceType: mv.pieceType
+          });
+        }
+      }
+      notifyHistoryListeners();
+      return true;
+    }
+
+    function exitHistoryInspect() {
+      if (inspectingPly === null) return false;
+      inspectingPly = null;
+      if (liveBoardSnapshotBeforeInspect) {
+        const snap = liveBoardSnapshotBeforeInspect;
+        liveBoardSnapshotBeforeInspect = null;
+        restoreBoardSnapshot(snap);
+      }
+      notifyHistoryListeners();
+      maybeScheduleAIMove();
       return true;
     }
 
@@ -4136,8 +4467,9 @@ export function initWizardChess(engineCallbacks = {}) {
       const tiltAxis = new THREE.Vector3(fallDirZ, 0, -fallDirX).normalize();
       const qTilt = new THREE.Quaternion();
 
-      // Smoothly frame the checkmate on the board if the user isn't manually flying the camera with WASD
-      if (heldCameraKeys.size === 0) {
+      const dramatic = currentSettings.kingFallDramatic !== false;
+      // Smoothly frame the checkmate on the board if the user isn't manually flying the camera and auto-focus is allowed
+      if (heldCameraKeys.size === 0 && currentSettings.duelCameraMode !== 'off') {
         const camSideX = homePos.x >= 0 ? -1.35 : 1.35;
         const camSideZ = homePos.z + forwardDirZ * 1.45;
         smoothCameraTo(
@@ -4147,15 +4479,15 @@ export function initWizardChess(engineCallbacks = {}) {
             BOARD_SURFACE_Y + 0.18,
             homePos.z + fallDirZ * 0.22
           ),
-          0.95
+          dramatic ? 0.95 : 0.60
         );
       }
 
       const RIM_RADIUS = 0.135;    // Pedestal bottom rim radius so the lower edge stays grounded on the board
       const MAX_FALL_RAD = 1.50;   // 86 degrees: King lies fallen on its side across the board tiles
-      const tStagger = 0.36;
-      const tImpact = 1.12;
-      const tTotal = 1.82;
+      const tStagger = dramatic ? 0.44 : 0.22;
+      const tImpact = dramatic ? 1.42 : 0.68;
+      const tTotal = dramatic ? 2.18 : 1.05;
 
       let elapsed = 0;
       let impactTriggered = false;
@@ -4201,7 +4533,7 @@ export function initWizardChess(engineCallbacks = {}) {
           // Phase 2: Accelerating Gravity Topple around the stone pedestal rim (0.12 rad -> 1.50 rad = 86 deg)
           checkmateState.phase = 'topple';
           const u = Math.min(1, (elapsed - tStagger) / (tImpact - tStagger));
-          const gravCurve = Math.pow(u, 2.25);
+          const gravCurve = Math.pow(u, dramatic ? 2.45 : 2.0);
           const theta = 0.12 + (MAX_FALL_RAD - 0.12) * gravCurve;
           applyKingTopplePose(theta, 0);
         } else {
@@ -4222,8 +4554,8 @@ export function initWizardChess(engineCallbacks = {}) {
           const theta = MAX_FALL_RAD - Math.abs(Math.sin(uBounce * Math.PI * 2.0)) * bounceAmp;
           applyKingTopplePose(theta, 0);
 
-          // Subtle damped camera tremor when the heavy stone King crashes onto the altar board
-          if (elapsed <= tImpact + 0.28) {
+          // Optional dramatic stone-impact camera tremor
+          if (dramatic && elapsed <= tImpact + 0.28) {
             const sProg = (elapsed - tImpact) / 0.28;
             const decay = (1 - sProg) * (1 - sProg);
             camera.position.y += Math.cos(sProg * Math.PI * 8) * 0.022 * decay;
@@ -4364,6 +4696,11 @@ export function initWizardChess(engineCallbacks = {}) {
 
       if (foundThreat && foundThreat !== hoveredThreatPiece) {
         hoveredThreatPiece = foundThreat;
+        for (const ch of squareHighlightsGroup.children) {
+          if (ch.userData?.isThreatArc && ch.material) {
+            ch.material.opacity = ch.userData.targetPiece === foundThreat ? 0.96 : 0.35;
+          }
+        }
         soundFX.playFearTremor();
         triggerPieceDialogue(
           foundThreat,
@@ -4373,13 +4710,18 @@ export function initWizardChess(engineCallbacks = {}) {
         );
       } else if (!foundThreat) {
         hoveredThreatPiece = null;
+        for (const ch of squareHighlightsGroup.children) {
+          if (ch.userData?.isThreatArc && ch.material) {
+            ch.material.opacity = ch.userData.baseOpacity ?? 0.58;
+          }
+        }
       }
     });
 
     renderer.domElement.addEventListener('pointerup', (e) => {
       const moveDist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (moveDist > 6) return;
-      if (isAnimatingMove || gameOver) return;
+      if (isAnimatingMove || gameOver || inspectingPly !== null) return;
 
       // Enforce turn ownership in Multiplayer, and in Single Player only block while AI auto-move timer is actively pending
       if (gameMode === 'multi' && currentTurn !== playerColor) return;
@@ -5078,6 +5420,25 @@ export function initWizardChess(engineCallbacks = {}) {
       setDuelCameraMode: (mode) => applyWizardSettings({ duelCameraMode: mode }),
       setSoundEnabled: (enabled) => applyWizardSettings({ soundEnabled: Boolean(enabled) }),
       setPieceVoicesEnabled: (enabled) => applyWizardSettings({ pieceVoicesEnabled: Boolean(enabled) }),
+      undoLastPlayerTurn,
+      inspectHistoryPly,
+      exitHistoryInspect,
+      getHistoryData: getHistorySnapshotPayload,
+      confirmPendingVoiceMove: () => {
+        if (!pendingVoiceMove) return { kind: 'error', message: 'No pending move to confirm.' };
+        const pm = pendingVoiceMove;
+        pendingVoiceMove = null;
+        const ok = executeChessMove(pm.move.fromR, pm.move.fromC, pm.move.toR, pm.move.toC);
+        notifyHistoryListeners();
+        if (!ok) return { kind: 'error', message: 'Could not execute pending move.' };
+        return { kind: 'move', move: pm.move, label: `Confirmed: ${pm.label}` };
+      },
+      cancelPendingVoiceMove: () => {
+        pendingVoiceMove = null;
+        clearSquareHighlights();
+        notifyHistoryListeners();
+        return { kind: 'action', action: 'cancel_pending', label: 'Move Cancelled' };
+      },
       executeVoiceCommand: (transcript) => {
         const raw = String(transcript || '').trim();
         const legal = getAllLegalMoves(currentTurn).map((m) => {
@@ -5105,6 +5466,17 @@ export function initWizardChess(engineCallbacks = {}) {
         }
         const parsed = parseVoiceCommand(raw, legal, friendly);
         if (parsed.kind === 'action') {
+          if (parsed.action === 'confirm_pending') {
+            return window.wizardChess.confirmPendingVoiceMove();
+          }
+          if (parsed.action === 'cancel_pending') {
+            return window.wizardChess.cancelPendingVoiceMove();
+          }
+          if (parsed.action === 'undo') {
+            const res = undoLastPlayerTurn();
+            if (!res.ok) return { kind: 'error', message: res.reason };
+            return parsed;
+          }
           if (parsed.action === 'reset') resetChessBoard(true);
           else if (parsed.action === 'ai_move') triggerAIMoveNow();
           else if (parsed.action === 'side_white') {
@@ -5128,6 +5500,9 @@ export function initWizardChess(engineCallbacks = {}) {
           return parsed;
         }
 
+        if (inspectingPly !== null) {
+          exitHistoryInspect();
+        }
         if (isAnimatingMove || gameOver) {
           return { kind: 'error', message: gameOver ? 'Match is finished — say "New Game" to play again.' : 'Wait for the current move to finish.' };
         }
@@ -5136,14 +5511,39 @@ export function initWizardChess(engineCallbacks = {}) {
         }
 
         if (parsed.kind === 'select') {
+          pendingVoiceMove = null;
           selectedSquare = { r: parsed.fromR, c: parsed.fromC };
           validMoves = getLegalMovesForPiece(parsed.fromR, parsed.fromC);
           showSquareHighlights(parsed.fromR, parsed.fromC, validMoves);
           soundFX.playSelect();
+          notifyHistoryListeners();
           return parsed;
         }
 
         if (parsed.kind === 'move') {
+          const isKingMove = parsed.move.pieceType === 'king';
+          const needsGuard =
+            currentSettings.confirmBeforeBlunder !== false &&
+            (parsed.move.capture || isKingMove);
+          if (needsGuard) {
+            const reason = parsed.move.capture ? 'Capture confirmation' : 'King safety guard';
+            pendingVoiceMove = {
+              move: parsed.move,
+              label: parsed.label,
+              reason
+            };
+            showPendingMoveHighlight(parsed.move);
+            soundFX.playSelect();
+            notifyHistoryListeners();
+            return {
+              kind: 'pending_confirm',
+              move: parsed.move,
+              label: parsed.label,
+              reason
+            };
+          }
+
+          pendingVoiceMove = null;
           const ok = executeChessMove(parsed.move.fromR, parsed.move.fromC, parsed.move.toR, parsed.move.toC);
           if (!ok) {
             return { kind: 'error', message: `Move ${squareToAlg(parsed.move.fromR, parsed.move.fromC)} to ${squareToAlg(parsed.move.toR, parsed.move.toC)} could not execute.` };
@@ -5775,6 +6175,9 @@ export function initWizardChess(engineCallbacks = {}) {
         playerColor = 'b';
       }
       resetChessBoard(true, true);
+      soundFX.probeNeuralTTS().then((ok) => {
+        if (ok) void soundFX.prefetchPiecePhrases();
+      });
       if (navigator.webdriver) {
         window.wizardChess.stepBy(0.9, 15);
       } else {

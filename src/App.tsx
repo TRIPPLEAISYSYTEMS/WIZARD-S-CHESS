@@ -3,8 +3,17 @@ import { initWizardChess } from './wizardChessEngine.js';
 import { loadWizardSettings, WizardChessSettings } from './chessSettings';
 import { SettingsModal } from './SettingsModal';
 import { OfflineIndicator, PWAInstallButton } from './usePWAInstall';
-import { VoiceCommandBar } from './VoiceCommandBar';
+import { PendingVoiceMove, VoiceCommandBar } from './VoiceCommandBar';
+import { HistoryMoveEntry, MoveHistoryDrawer } from './MoveHistoryDrawer';
 import type { ParsedVoiceOutcome } from './voiceChessParser';
+
+interface HistoryPayload {
+  moves: HistoryMoveEntry[];
+  pgnText: string;
+  inspectingPly: number | null;
+  canUndo: boolean;
+  pendingVoiceMove: PendingVoiceMove | null;
+}
 
 type WizardWindow = Window & {
   wizardChess?: {
@@ -12,6 +21,11 @@ type WizardWindow = Window & {
     applySettings?: (patch: Partial<WizardChessSettings>) => WizardChessSettings;
     getSettings?: () => WizardChessSettings;
     executeVoiceCommand?: (transcript: string) => ParsedVoiceOutcome;
+    confirmPendingVoiceMove?: () => ParsedVoiceOutcome;
+    cancelPendingVoiceMove?: () => ParsedVoiceOutcome;
+    undoLastPlayerTurn?: () => { ok: boolean; reason?: string };
+    inspectHistoryPly?: (ply: number) => boolean;
+    exitHistoryInspect?: () => boolean;
   };
 };
 
@@ -20,13 +34,24 @@ export default function App() {
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [voiceBarOpen, setVoiceBarOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [settings, setSettings] = useState<WizardChessSettings>(() => loadWizardSettings());
+  const [historyState, setHistoryState] = useState<HistoryPayload>({
+    moves: [],
+    pgnText: '',
+    inspectingPly: null,
+    canUndo: false,
+    pendingVoiceMove: null,
+  });
 
   useEffect(() => {
     if (initializedRef.current) return;
     initializedRef.current = true;
     initWizardChess({
       onOpenSettings: () => setSettingsOpen(true),
+      onHistoryChange: (payload: HistoryPayload) => {
+        setHistoryState(payload);
+      },
     });
   }, []);
 
@@ -38,10 +63,13 @@ export default function App() {
         setMobileSheetOpen(false);
         setSettingsOpen(false);
         setVoiceBarOpen(false);
+        setHistoryOpen(false);
         return;
       }
       if (!typingInInput && (e.key === 'v' || e.key === 'V')) {
         setVoiceBarOpen((prev) => !prev);
+      } else if (!typingInInput && (e.key === 'm' || e.key === 'M')) {
+        setHistoryOpen((prev) => !prev);
       }
     };
     const handleResize = () => {
@@ -88,6 +116,11 @@ export default function App() {
     return win.wizardChess.executeVoiceCommand(transcript);
   };
 
+  const handleUndoTurn = () => {
+    const win = window as unknown as WizardWindow;
+    win.wizardChess?.undoLastPlayerTurn?.();
+  };
+
   return (
     <>
       <div id="loading-overlay">
@@ -110,6 +143,21 @@ export default function App() {
       >
         Show UI
       </button>
+
+      {historyState.inspectingPly !== null && (
+        <div className="inspect-floating-pill">
+          <span>Inspecting Move #{historyState.inspectingPly}</span>
+          <button
+            type="button"
+            onClick={() => {
+              const win = window as unknown as WizardWindow;
+              win.wizardChess?.exitHistoryInspect?.();
+            }}
+          >
+            Return to Live
+          </button>
+        </div>
+      )}
 
       <div id="hud-top">
         <div className="hud-group" id="hud-left">
@@ -185,6 +233,19 @@ export default function App() {
             Play as Black
           </button>
           <button
+            type="button"
+            className="hud-btn"
+            id="btn-undo"
+            disabled={!historyState.canUndo}
+            title={historyState.canUndo ? 'Take back last turn (Casual Tiers 1–6)' : 'Undo available in Casual tiers when moves exist'}
+            onClick={() => {
+              setMobileSheetOpen(false);
+              handleUndoTurn();
+            }}
+          >
+            Undo
+          </button>
+          <button
             className="hud-btn"
             id="btn-ai-move"
             title="Let the AI make the next move immediately"
@@ -237,7 +298,7 @@ export default function App() {
           </button>
 
           <div className="hud-divider" aria-hidden="true"></div>
-          <div className="mobile-sheet-section-label">Voice, Display &amp; Settings</div>
+          <div className="mobile-sheet-section-label">Voice, Chronicle &amp; Settings</div>
 
           <button
             type="button"
@@ -250,6 +311,19 @@ export default function App() {
             }}
           >
             Voice [V]
+          </button>
+
+          <button
+            type="button"
+            className={`hud-btn ${historyOpen ? 'active' : ''}`}
+            id="btn-history"
+            title="Open Move History & PGN Chronicle (Shortcut: M)"
+            onClick={() => {
+              setMobileSheetOpen(false);
+              setHistoryOpen((prev) => !prev);
+            }}
+          >
+            Moves [M]
           </button>
 
           <button
@@ -284,13 +358,42 @@ export default function App() {
 
       <VoiceCommandBar
         open={voiceBarOpen}
+        confirmBeforeBlunder={settings.confirmBeforeBlunder}
+        pendingMove={historyState.pendingVoiceMove}
+        onToggleConfirmBeforeBlunder={(val) => handleUpdateSettings({ confirmBeforeBlunder: val })}
+        onConfirmPendingMove={() => {
+          const win = window as unknown as WizardWindow;
+          win.wizardChess?.confirmPendingVoiceMove?.();
+        }}
+        onCancelPendingMove={() => {
+          const win = window as unknown as WizardWindow;
+          win.wizardChess?.cancelPendingVoiceMove?.();
+        }}
         onClose={() => setVoiceBarOpen(false)}
         onExecuteCommand={handleExecuteVoiceCommand}
       />
 
+      <MoveHistoryDrawer
+        open={historyOpen}
+        moves={historyState.moves}
+        pgnText={historyState.pgnText}
+        inspectingPly={historyState.inspectingPly}
+        onInspectPly={(ply) => {
+          const win = window as unknown as WizardWindow;
+          win.wizardChess?.inspectHistoryPly?.(ply);
+        }}
+        onExitInspect={() => {
+          const win = window as unknown as WizardWindow;
+          win.wizardChess?.exitHistoryInspect?.();
+        }}
+        onUndoMove={handleUndoTurn}
+        canUndo={historyState.canUndo}
+        onClose={() => setHistoryOpen(false)}
+      />
+
       <div id="hud-bottom">
         <div className="hint-pill" id="controls-hint">
-          <strong>Controls:</strong> Click Piece to Move &nbsp;•&nbsp; V: Voice Cmd &nbsp;•&nbsp; Left-Drag: Orbit &nbsp;•&nbsp; Scroll: Zoom &nbsp;•&nbsp; H: Hide UI
+          <strong>Controls:</strong> Click Piece to Move &nbsp;•&nbsp; V: Voice &nbsp;•&nbsp; M: Moves &nbsp;•&nbsp; H: Hide UI
         </div>
         <div className="captured-pill" id="captured-tray"></div>
       </div>

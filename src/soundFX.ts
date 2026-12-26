@@ -1,9 +1,56 @@
-import { DialogueMood, getPieceVoiceProfile } from './pieceDialogue';
+import {
+  buildPieceSpeechConfig,
+  ChessPieceType,
+  DialogueMood,
+  getPieceVoiceProfile,
+  pickPiecePhrase,
+} from './pieceDialogue';
+
+export type VoiceEngineMode = 'auto' | 'neural' | 'device';
+
+interface FormantSpec {
+  f0: number;
+  f1: number;
+  f2: number;
+  f3: number;
+  reverbWet: number;
+  gravelHz: number;
+}
+
+const PIECE_FORMANTS: Record<ChessPieceType, FormantSpec> = {
+  king: { f0: 112, f1: 420, f2: 920, f3: 2250, reverbWet: 0.25, gravelHz: 0 },
+  queen: { f0: 215, f1: 580, f2: 1480, f3: 2680, reverbWet: 0.14, gravelHz: 0 },
+  rook: { f0: 96, f1: 360, f2: 780, f3: 2050, reverbWet: 0.16, gravelHz: 32 },
+  bishop: { f0: 148, f1: 490, f2: 1220, f3: 2450, reverbWet: 0.34, gravelHz: 0 },
+  knight: { f0: 174, f1: 520, f2: 1350, f3: 2560, reverbWet: 0.12, gravelHz: 0 },
+  pawn: { f0: 205, f1: 610, f2: 1580, f3: 2740, reverbWet: 0.06, gravelHz: 18 },
+};
+
+const MAX_AUDIO_CACHE = 120;
+const PIECE_COOLDOWN_MS = 1650;
+const GLOBAL_DUCK_COOLDOWN_MS = 480;
 
 class WizardSoundFX {
   private ctx: AudioContext | null = null;
+  private sfxGain: GainNode | null = null;
+  private voiceGain: GainNode | null = null;
+  private reverbBuffer: AudioBuffer | null = null;
+  private activeVoiceSource: AudioBufferSourceNode | null = null;
+  private activeSpeechSeq = 0;
+
   private enabled = true;
   private voicesEnabled = true;
+  private voiceEngine: VoiceEngineMode = 'auto';
+  private voiceDucking = true;
+  private neuralAvailable: boolean | null = null;
+  private lastVoiceError: string | null = null;
+
+  private audioCache = new Map<string, AudioBuffer>();
+  private inFlightTTS = new Map<string, Promise<AudioBuffer | null>>();
+  private lastSpokenByPiece = new Map<string, number>();
+  private lastGlobalSpeakMs = 0;
+  private cachedVoices: SpeechSynthesisVoice[] = [];
+  private voicesListenerAttached = false;
 
   setEnabled(val: boolean): void {
     this.enabled = Boolean(val);
@@ -19,7 +66,43 @@ class WizardSoundFX {
     }
   }
 
+  setVoiceEngine(mode: VoiceEngineMode): void {
+    this.voiceEngine = mode === 'neural' || mode === 'device' ? mode : 'auto';
+  }
+
+  setVoiceDucking(val: boolean): void {
+    this.voiceDucking = Boolean(val);
+    if (!this.voiceDucking && this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.06);
+    }
+  }
+
+  getVoiceEngineStatus(): {
+    mode: VoiceEngineMode;
+    neuralAvailable: boolean | null;
+    cachedCount: number;
+    lastError: string | null;
+  } {
+    return {
+      mode: this.voiceEngine,
+      neuralAvailable: this.neuralAvailable,
+      cachedCount: this.audioCache.size,
+      lastError: this.lastVoiceError,
+    };
+  }
+
   stopSpeech(): void {
+    this.activeSpeechSeq += 1;
+    if (this.activeVoiceSource) {
+      try {
+        this.activeVoiceSource.stop();
+        this.activeVoiceSource.disconnect();
+      } catch {
+        // Ignore already-stopped AudioBufferSourceNode
+      }
+      this.activeVoiceSource = null;
+    }
+    this.releaseSfxDuck();
     try {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
@@ -32,10 +115,19 @@ class WizardSoundFX {
   private ensureContext(): AudioContext | null {
     if (!this.enabled || typeof window === 'undefined') return null;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       try {
         this.ctx = new AudioCtx();
+        this.sfxGain = this.ctx.createGain();
+        this.sfxGain.gain.value = 1.0;
+        this.sfxGain.connect(this.ctx.destination);
+
+        this.voiceGain = this.ctx.createGain();
+        this.voiceGain.gain.value = 1.0;
+        this.voiceGain.connect(this.ctx.destination);
       } catch {
         return null;
       }
@@ -46,9 +138,408 @@ class WizardSoundFX {
     return this.ctx;
   }
 
-  playSelect(): void {
+  private getSfxDestination(): AudioNode | null {
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx) return null;
+    return this.sfxGain || ctx.destination;
+  }
+
+  private getCathedralImpulse(ctx: AudioContext): AudioBuffer {
+    if (this.reverbBuffer && this.reverbBuffer.sampleRate === ctx.sampleRate) {
+      return this.reverbBuffer;
+    }
+    const dur = 0.85;
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        const t = i / ctx.sampleRate;
+        const decay = Math.exp(-t * 5.2);
+        const earlyTap =
+          i === Math.floor(0.018 * ctx.sampleRate)
+            ? 0.55
+            : i === Math.floor(0.041 * ctx.sampleRate)
+              ? 0.35
+              : 0;
+        data[i] = ((Math.random() * 2 - 1) * 0.45 * decay) + earlyTap * (ch === 0 ? 1 : -0.85);
+      }
+    }
+    this.reverbBuffer = buf;
+    return buf;
+  }
+
+  private duckSfxFor(durationSec: number): void {
+    if (!this.voiceDucking || !this.ctx || !this.sfxGain) return;
+    const now = this.ctx.currentTime;
+    this.sfxGain.gain.cancelScheduledValues(now);
+    this.sfxGain.gain.setTargetAtTime(0.38, now, 0.03);
+    this.sfxGain.gain.setTargetAtTime(1.0, now + Math.max(0.25, durationSec), 0.16);
+  }
+
+  private releaseSfxDuck(): void {
+    if (!this.ctx || !this.sfxGain) return;
+    this.sfxGain.gain.cancelScheduledValues(this.ctx.currentTime);
+    this.sfxGain.gain.setTargetAtTime(1.0, this.ctx.currentTime, 0.08);
+  }
+
+  private cacheSet(key: string, buffer: AudioBuffer): void {
+    if (this.audioCache.has(key)) this.audioCache.delete(key);
+    while (this.audioCache.size >= MAX_AUDIO_CACHE) {
+      const oldest = this.audioCache.keys().next().value;
+      if (!oldest) break;
+      this.audioCache.delete(oldest);
+    }
+    this.audioCache.set(key, buffer);
+  }
+
+  async probeNeuralTTS(): Promise<boolean> {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') {
+      this.neuralAvailable = false;
+      return false;
+    }
+    // Capacitor file/https local origin without API backend returns non-JSON or network error
+    const proto = window.location.protocol;
+    if (proto === 'capacitor:' || proto === 'file:') {
+      this.neuralAvailable = false;
+      return false;
+    }
+    try {
+      const res = await fetch('/api/tts/status', { method: 'GET' });
+      if (!res.ok) {
+        this.neuralAvailable = false;
+        return false;
+      }
+      const data = (await res.json()) as { available?: boolean };
+      this.neuralAvailable = Boolean(data?.available);
+      return this.neuralAvailable;
+    } catch {
+      this.neuralAvailable = false;
+      return false;
+    }
+  }
+
+  async prefetchPiecePhrases(): Promise<void> {
+    if (this.voiceEngine === 'device' || this.neuralAvailable === false) return;
+    const pieces: ChessPieceType[] = ['king', 'queen', 'rook', 'bishop', 'knight', 'pawn'];
+    for (const p of pieces) {
+      const line = pickPiecePhrase(p, 'tauntEnemy');
+      if (line) {
+        void this.fetchNeuralBuffer(line, p, 'taunt', 'w');
+      }
+    }
+  }
+
+  private base64ToArrayBuffer(b64: string): ArrayBuffer {
+    const binStr = atob(b64);
+    const len = binStr.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return bytes.buffer;
+  }
+
+  private async fetchNeuralBuffer(
+    text: string,
+    pieceType: ChessPieceType,
+    mood: DialogueMood,
+    color: 'w' | 'b'
+  ): Promise<AudioBuffer | null> {
+    const key = `${pieceType}:${color}:${mood}:${text}`;
+    const cached = this.audioCache.get(key);
+    if (cached) {
+      this.audioCache.delete(key);
+      this.audioCache.set(key, cached);
+      return cached;
+    }
+
+    const existing = this.inFlightTTS.get(key);
+    if (existing) return existing;
+
+    const task = (async () => {
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 3200);
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, pieceType, mood, color }),
+          signal: controller.signal,
+        });
+        window.clearTimeout(timer);
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+          if (errBody?.code === 'MISSING_API_KEY' || res.status === 503 || res.status === 404) {
+            this.neuralAvailable = false;
+          }
+          this.lastVoiceError = errBody?.error || `Voice server returned ${res.status}`;
+          return null;
+        }
+
+        const data = (await res.json()) as { audioBase64?: string };
+        if (!data?.audioBase64) return null;
+
+        const ctx = this.ensureContext();
+        if (!ctx) return null;
+        const arrBuf = this.base64ToArrayBuffer(data.audioBase64);
+        const decoded = await ctx.decodeAudioData(arrBuf);
+        this.cacheSet(key, decoded);
+        this.neuralAvailable = true;
+        this.lastVoiceError = null;
+        return decoded;
+      } catch (err) {
+        this.lastVoiceError = err instanceof Error ? err.message : 'Neural voice request failed';
+        return null;
+      } finally {
+        this.inFlightTTS.delete(key);
+      }
+    })();
+
+    this.inFlightTTS.set(key, task);
+    return task;
+  }
+
+  private playBufferThroughVocalChain(
+    buffer: AudioBuffer,
+    pieceType: ChessPieceType,
+    color: 'w' | 'b',
+    mood: DialogueMood
+  ): void {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.voiceGain) return;
+    const spec = PIECE_FORMANTS[pieceType] || PIECE_FORMANTS.pawn;
+    const profile = getPieceVoiceProfile(pieceType);
+
+    if (this.voiceDucking && this.activeVoiceSource) {
+      try {
+        this.activeVoiceSource.stop();
+        this.activeVoiceSource.disconnect();
+      } catch {
+        // Ignore already stopped
+      }
+      this.activeVoiceSource = null;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    // Slight White vs Black pitch/cadence separation so identical piece classes remain distinguishable
+    src.playbackRate.value = color === 'b' ? 0.96 : 1.02;
+
+    // Timbre separation filter chain: Low-shelf (Black weight vs White clarity) + Formant EQ + Cathedral Reverb
+    const lowShelf = ctx.createBiquadFilter();
+    lowShelf.type = 'lowshelf';
+    lowShelf.frequency.value = 185;
+    lowShelf.gain.value = color === 'b' ? 3.5 : -1.0;
+
+    const formantPeak = ctx.createBiquadFilter();
+    formantPeak.type = 'peaking';
+    formantPeak.frequency.value = profile.timberHz;
+    formantPeak.Q.value = 1.6;
+    formantPeak.gain.value = pieceType === 'rook' || pieceType === 'king' ? 3.2 : 2.2;
+
+    const highShelf = ctx.createBiquadFilter();
+    highShelf.type = 'highshelf';
+    highShelf.frequency.value = 3100;
+    highShelf.gain.value = color === 'b' ? -2.8 : 1.8;
+
+    const dryGain = ctx.createGain();
+    dryGain.gain.value = mood === 'fear' ? 0.78 : 0.96;
+
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = spec.reverbWet;
+
+    const convolver = ctx.createConvolver();
+    convolver.buffer = this.getCathedralImpulse(ctx);
+
+    src.connect(lowShelf).connect(formantPeak).connect(highShelf);
+    highShelf.connect(dryGain).connect(this.voiceGain);
+    highShelf.connect(convolver).connect(wetGain).connect(this.voiceGain);
+
+    this.duckSfxFor(buffer.duration / src.playbackRate.value);
+    this.activeVoiceSource = src;
+    src.onended = () => {
+      if (this.activeVoiceSource === src) {
+        this.activeVoiceSource = null;
+      }
+      this.releaseSfxDuck();
+    };
+    src.start(ctx.currentTime);
+  }
+
+  private ensureSpeechVoicesLoaded(): SpeechSynthesisVoice[] {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+    const synth = window.speechSynthesis;
+    if (!this.voicesListenerAttached) {
+      this.voicesListenerAttached = true;
+      try {
+        synth.addEventListener('voiceschanged', () => {
+          this.cachedVoices = synth.getVoices();
+        });
+      } catch {
+        // Ignore older browsers without addEventListener on speechSynthesis
+      }
+    }
+    const list = synth.getVoices();
+    if (list.length > 0) this.cachedVoices = list;
+    return this.cachedVoices;
+  }
+
+  private pickDistinctSpeechVoice(
+    pieceType: ChessPieceType,
+    color: 'w' | 'b'
+  ): SpeechSynthesisVoice | null {
+    const voices = this.ensureSpeechVoicesLoaded();
+    if (!voices || voices.length === 0) return null;
+
+    const enVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('en'));
+    const pool = enVoices.length > 0 ? enVoices : voices;
+    const hints = getPieceVoiceProfile(pieceType).voiceMatchHints;
+
+    for (const hint of hints) {
+      const match = pool.find((v) => v.name.toLowerCase().includes(hint.toLowerCase()));
+      if (match) {
+        // If matching same voice for Black & White, shift index by 1 when another voice exists
+        if (color === 'b' && pool.length > 1) {
+          const idx = pool.indexOf(match);
+          return pool[(idx + 1) % pool.length];
+        }
+        return match;
+      }
+    }
+
+    const order: Record<ChessPieceType, number> = {
+      king: 0,
+      queen: 1,
+      rook: 2,
+      bishop: 3,
+      knight: 4,
+      pawn: 5,
+    };
+    const baseIdx = order[pieceType] ?? 0;
+    const sideOffset = color === 'b' ? 3 : 0;
+    return pool[(baseIdx + sideOffset) % pool.length] || null;
+  }
+
+  /**
+   * Low-latency bundled-style procedural formant vocal bank for offline / Android APK consistency.
+   * Reinforces each piece's unique timbre (King baritone reverb, Queen alto swell, Rook stone gravel,
+   * Bishop liturgical chime-echo, Knight theatrical cadence, Pawn scrappy grit).
+   */
+  private playFormantVocalCue(
+    pieceType: ChessPieceType,
+    mood: DialogueMood,
+    color: 'w' | 'b'
+  ): void {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.voiceGain) return;
+    const spec = PIECE_FORMANTS[pieceType] || PIECE_FORMANTS.pawn;
+    const now = ctx.currentTime;
+    const dur = mood === 'beg' ? 0.34 : 0.22;
+
+    const colorPitchMul = color === 'b' ? 0.87 : 1.05;
+    const moodMul = mood === 'beg' ? 1.24 : mood === 'fear' ? 1.12 : mood === 'cheer' ? 1.08 : 0.96;
+    const baseF0 = spec.f0 * colorPitchMul * moodMul;
+
+    const src = ctx.createOscillator();
+    src.type = pieceType === 'rook' || pieceType === 'pawn' ? 'sawtooth' : 'triangle';
+    src.frequency.setValueAtTime(baseF0, now);
+    if (mood === 'cheer') {
+      src.frequency.exponentialRampToValueAtTime(baseF0 * 1.18, now + dur * 0.65);
+    } else if (mood === 'taunt') {
+      src.frequency.exponentialRampToValueAtTime(baseF0 * 0.86, now + dur);
+    } else {
+      src.frequency.exponentialRampToValueAtTime(baseF0 * 1.06, now + dur);
+    }
+
+    if (spec.gravelHz > 0) {
+      const gravel = ctx.createOscillator();
+      const gravelGain = ctx.createGain();
+      gravel.type = 'sine';
+      gravel.frequency.value = spec.gravelHz;
+      gravelGain.gain.value = 14;
+      gravel.connect(gravelGain).connect(src.frequency);
+      gravel.start(now);
+      gravel.stop(now + dur + 0.02);
+    }
+
+    const f1 = ctx.createBiquadFilter();
+    f1.type = 'bandpass';
+    f1.frequency.value = spec.f1 * (color === 'b' ? 0.9 : 1.05);
+    f1.Q.value = 4.2;
+
+    const f2 = ctx.createBiquadFilter();
+    f2.type = 'bandpass';
+    f2.frequency.value = spec.f2 * (color === 'b' ? 0.92 : 1.04);
+    f2.Q.value = 5.0;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.001, now);
+    env.gain.linearRampToValueAtTime(0.055, now + 0.03);
+    env.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    src.connect(f1).connect(env);
+    src.connect(f2).connect(env);
+    env.connect(this.voiceGain);
+
+    if (spec.reverbWet > 0.15) {
+      const wet = ctx.createGain();
+      wet.gain.value = spec.reverbWet * 0.55;
+      const conv = ctx.createConvolver();
+      conv.buffer = this.getCathedralImpulse(ctx);
+      env.connect(conv).connect(wet).connect(this.voiceGain);
+    }
+
+    src.start(now);
+    src.stop(now + dur + 0.03);
+  }
+
+  private speakDeviceFallback(
+    text: string,
+    pieceType: ChessPieceType,
+    mood: DialogueMood,
+    color: 'w' | 'b',
+    interrupt: boolean
+  ): void {
+    this.playFormantVocalCue(pieceType, mood, color);
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      const synth = window.speechSynthesis;
+      if (interrupt || this.voiceDucking) {
+        synth.cancel();
+      }
+      const prof = getPieceVoiceProfile(pieceType);
+      const utter = new SpeechSynthesisUtterance(text);
+      const chosenVoice = this.pickDistinctSpeechVoice(pieceType, color);
+      if (chosenVoice) {
+        utter.voice = chosenVoice;
+      }
+
+      // Strong White vs Black vocal separation
+      const colorPitchShift = color === 'w' ? 0.08 : -0.11;
+      const moodPitch =
+        mood === 'beg' ? 0.24 : mood === 'fear' ? 0.14 : mood === 'cheer' ? 0.10 : -0.06;
+      const moodRate =
+        mood === 'beg' ? 1.14 : mood === 'fear' ? 1.06 : mood === 'cheer' ? 1.06 : 0.96;
+
+      utter.pitch = Math.max(0.45, Math.min(1.85, prof.pitch + colorPitchShift + moodPitch));
+      utter.rate = Math.max(0.72, Math.min(1.45, prof.rate * moodRate));
+      utter.volume = mood === 'fear' ? 0.72 : 0.94;
+
+      this.duckSfxFor(Math.min(3.0, Math.max(0.8, text.length * 0.055)));
+      utter.onend = () => this.releaseSfxDuck();
+      utter.onerror = () => this.releaseSfxDuck();
+      synth.speak(utter);
+    } catch {
+      this.releaseSfxDuck();
+    }
+  }
+
+  playSelect(): void {
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -57,14 +548,15 @@ class WizardSoundFX {
     osc.frequency.exponentialRampToValueAtTime(680, now + 0.055);
     gain.gain.setValueAtTime(0.05, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
     osc.start(now);
     osc.stop(now + 0.075);
   }
 
   playStoneSlide(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const dur = 0.24;
     const bufferSize = Math.floor(ctx.sampleRate * dur);
@@ -85,13 +577,14 @@ class WizardSoundFX {
     gain.gain.setValueAtTime(0.08, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
 
-    noise.connect(filter).connect(gain).connect(ctx.destination);
+    noise.connect(filter).connect(gain).connect(dest);
     noise.start(now);
   }
 
   playFearTremor(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const lfo = ctx.createOscillator();
@@ -110,64 +603,95 @@ class WizardSoundFX {
     gain.gain.setValueAtTime(0.035, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
 
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
     osc.start(now);
     lfo.start(now);
     osc.stop(now + 0.28);
     lfo.stop(now + 0.28);
   }
 
-  playFearScream(pieceType = 'pawn'): void {
+  playFearScream(pieceType = 'pawn', color: 'w' | 'b' = 'w'): void {
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
-    const prof = getPieceVoiceProfile(pieceType);
-    const baseHz = 360 * prof.pitch;
+    const normalized = (pieceType?.toLowerCase() || 'pawn') as ChessPieceType;
+    const spec = PIECE_FORMANTS[normalized] || PIECE_FORMANTS.pawn;
+    const colorScale = color === 'b' ? 0.88 : 1.06;
+    const baseHz = spec.f0 * 2.1 * colorScale;
 
-    const osc = ctx.createOscillator();
-    const osc2 = ctx.createOscillator();
+    // 3-formant human vocal tract scream/gasp + aspirated breath noise
+    const glottal = ctx.createOscillator();
+    const subHarmonic = ctx.createOscillator();
     const vib = ctx.createOscillator();
     const vibGain = ctx.createGain();
-    const formant = ctx.createBiquadFilter();
-    const gain = ctx.createGain();
 
-    osc.type = 'sawtooth';
-    osc2.type = 'triangle';
-    osc.frequency.setValueAtTime(baseHz * 1.15, now);
-    osc.frequency.exponentialRampToValueAtTime(baseHz * 1.55, now + 0.08);
-    osc.frequency.exponentialRampToValueAtTime(baseHz * 0.62, now + 0.44);
+    glottal.type = 'sawtooth';
+    subHarmonic.type = 'triangle';
+    glottal.frequency.setValueAtTime(baseHz * 1.05, now);
+    glottal.frequency.exponentialRampToValueAtTime(baseHz * 1.48, now + 0.09);
+    glottal.frequency.exponentialRampToValueAtTime(baseHz * 0.68, now + 0.48);
 
-    osc2.frequency.setValueAtTime(baseHz * 2.02, now);
-    osc2.frequency.exponentialRampToValueAtTime(baseHz * 1.1, now + 0.44);
+    subHarmonic.frequency.setValueAtTime(baseHz * 0.5, now);
+    subHarmonic.frequency.exponentialRampToValueAtTime(baseHz * 0.38, now + 0.48);
 
     vib.type = 'sine';
-    vib.frequency.setValueAtTime(19, now);
-    vibGain.gain.setValueAtTime(22, now);
-    vib.connect(vibGain).connect(osc.frequency);
+    vib.frequency.setValueAtTime(16, now);
+    vibGain.gain.setValueAtTime(20, now);
+    vib.connect(vibGain).connect(glottal.frequency);
 
-    formant.type = 'bandpass';
-    formant.frequency.setValueAtTime(1050 * prof.pitch, now);
-    formant.Q.setValueAtTime(2.6, now);
+    const f1 = ctx.createBiquadFilter();
+    f1.type = 'bandpass';
+    f1.frequency.setValueAtTime(spec.f1 * 1.25 * colorScale, now);
+    f1.Q.setValueAtTime(4.5, now);
 
-    gain.gain.setValueAtTime(0.002, now);
-    gain.gain.linearRampToValueAtTime(0.085, now + 0.045);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+    const f2 = ctx.createBiquadFilter();
+    f2.type = 'bandpass';
+    f2.frequency.setValueAtTime(spec.f2 * 1.15 * colorScale, now);
+    f2.Q.setValueAtTime(5.2, now);
 
-    osc.connect(formant);
-    osc2.connect(formant);
-    formant.connect(gain).connect(ctx.destination);
+    const f3 = ctx.createBiquadFilter();
+    f3.type = 'bandpass';
+    f3.frequency.setValueAtTime(spec.f3, now);
+    f3.Q.setValueAtTime(6.0, now);
 
-    osc.start(now);
-    osc2.start(now);
+    // Breath aspiration burst
+    const breathLen = Math.floor(ctx.sampleRate * 0.32);
+    const breathBuf = ctx.createBuffer(1, breathLen, ctx.sampleRate);
+    const breathData = breathBuf.getChannelData(0);
+    for (let i = 0; i < breathLen; i++) {
+      breathData[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / breathLen, 1.4);
+    }
+    const breathSrc = ctx.createBufferSource();
+    breathSrc.buffer = breathBuf;
+    const breathGain = ctx.createGain();
+    breathGain.gain.value = 0.04;
+
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(0.002, now);
+    master.gain.linearRampToValueAtTime(0.075, now + 0.045);
+    master.gain.exponentialRampToValueAtTime(0.001, now + 0.50);
+
+    glottal.connect(f1).connect(master);
+    glottal.connect(f2).connect(master);
+    glottal.connect(f3).connect(master);
+    subHarmonic.connect(f1);
+    breathSrc.connect(breathGain).connect(f2);
+    master.connect(dest);
+
+    glottal.start(now);
+    subHarmonic.start(now);
     vib.start(now);
-    osc.stop(now + 0.48);
-    osc2.stop(now + 0.48);
-    vib.stop(now + 0.48);
+    breathSrc.start(now);
+    glottal.stop(now + 0.52);
+    subHarmonic.stop(now + 0.52);
+    vib.stop(now + 0.52);
   }
 
   playCheerFanfare(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const freqs = [392.0, 493.88, 587.33];
     freqs.forEach((f, idx) => {
@@ -178,18 +702,18 @@ class WizardSoundFX {
       osc.frequency.setValueAtTime(f, t0);
       gain.gain.setValueAtTime(0.045, t0);
       gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.34);
-      osc.connect(gain).connect(ctx.destination);
+      osc.connect(gain).connect(dest);
       osc.start(t0);
       osc.stop(t0 + 0.36);
     });
   }
 
   playSwordStrike(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
 
-    // Metallic blade ring
     const osc1 = ctx.createOscillator();
     const osc2 = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -205,7 +729,7 @@ class WizardSoundFX {
 
     osc1.connect(gain);
     osc2.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(dest);
     osc1.start(now);
     osc2.start(now);
     osc1.stop(now + 0.25);
@@ -213,11 +737,11 @@ class WizardSoundFX {
   }
 
   playBodyCollapse(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
 
-    // Heavy stone thud on the altar
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
@@ -225,14 +749,15 @@ class WizardSoundFX {
     osc.frequency.exponentialRampToValueAtTime(38, now + 0.22);
     gain.gain.setValueAtTime(0.22, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(dest);
     osc.start(now);
     osc.stop(now + 0.26);
   }
 
   playStoneCrumble(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const dur = 0.42;
     const bufferSize = Math.floor(ctx.sampleRate * dur);
@@ -255,13 +780,14 @@ class WizardSoundFX {
     gain.gain.setValueAtTime(0.18, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
 
-    noise.connect(filter).connect(gain).connect(ctx.destination);
+    noise.connect(filter).connect(gain).connect(dest);
     noise.start(now);
   }
 
   playCheckmate(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const dest = this.getSfxDestination();
+    const ctx = this.ctx;
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const notes = [220, 277.18, 329.63, 440];
     notes.forEach((freq, idx) => {
@@ -271,7 +797,7 @@ class WizardSoundFX {
       osc.frequency.setValueAtTime(freq, now + idx * 0.06);
       gain.gain.setValueAtTime(0.07, now + idx * 0.06);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
-      osc.connect(gain).connect(ctx.destination);
+      osc.connect(gain).connect(dest);
       osc.start(now + idx * 0.06);
       osc.stop(now + 1.25);
     });
@@ -285,27 +811,73 @@ class WizardSoundFX {
     interrupt = false
   ): void {
     if (!this.enabled || !this.voicesEnabled || !text) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    try {
-      const synth = window.speechSynthesis;
-      if (interrupt) {
-        synth.cancel();
-      }
-      const prof = getPieceVoiceProfile(pieceType);
-      const utter = new SpeechSynthesisUtterance(text);
-      const colorShift = color === 'w' ? 0.05 : -0.06;
-      const moodPitch =
-        mood === 'beg' ? 0.22 : mood === 'fear' ? 0.14 : mood === 'cheer' ? 0.09 : -0.05;
-      const moodRate =
-        mood === 'beg' ? 1.12 : mood === 'fear' ? 1.05 : mood === 'cheer' ? 1.06 : 0.98;
+    const normalized = (pieceType?.toLowerCase() || 'pawn') as ChessPieceType;
+    const nowMs = Date.now();
+    const cooldownKey = `${normalized}:${color}`;
+    const lastPieceMs = this.lastSpokenByPiece.get(cooldownKey) || 0;
 
-      utter.pitch = Math.max(0.5, Math.min(1.85, prof.pitch + colorShift + moodPitch));
-      utter.rate = Math.max(0.75, Math.min(1.45, prof.rate * moodRate));
-      utter.volume = mood === 'fear' ? 0.68 : 0.92;
-      synth.speak(utter);
-    } catch {
-      // Ignore synthesis restrictions in headless or restricted webviews
+    // Enforce per-piece cooldowns & ducking overlap protection so chain captures never stack noise
+    if (!interrupt) {
+      if (nowMs - lastPieceMs < PIECE_COOLDOWN_MS) return;
+      if (this.voiceDucking && nowMs - this.lastGlobalSpeakMs < GLOBAL_DUCK_COOLDOWN_MS) return;
     }
+
+    this.lastSpokenByPiece.set(cooldownKey, nowMs);
+    this.lastGlobalSpeakMs = nowMs;
+
+    if (interrupt) {
+      this.stopSpeech();
+    }
+
+    const seq = ++this.activeSpeechSeq;
+    const shouldTryNeural = this.voiceEngine !== 'device' && this.neuralAvailable !== false;
+
+    if (!shouldTryNeural) {
+      this.speakDeviceFallback(text, normalized, mood, color, interrupt);
+      return;
+    }
+
+    const key = `${normalized}:${color}:${mood}:${text}`;
+    const cachedBuf = this.audioCache.get(key);
+    if (cachedBuf) {
+      this.playBufferThroughVocalChain(cachedBuf, normalized, color, mood);
+      return;
+    }
+
+    // Fetch neural WAV; if fast (<680ms) & still current, play it cleanly, otherwise use offline fallback
+    let settled = false;
+    const fallbackTimer =
+      this.voiceEngine === 'auto'
+        ? window.setTimeout(() => {
+            if (settled || seq !== this.activeSpeechSeq) return;
+            settled = true;
+            this.speakDeviceFallback(text, normalized, mood, color, interrupt);
+          }, 680)
+        : null;
+
+    void this.fetchNeuralBuffer(text, normalized, mood, color).then((buf) => {
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+      if (settled || seq !== this.activeSpeechSeq) return;
+      settled = true;
+
+      if (buf) {
+        this.playBufferThroughVocalChain(buf, normalized, color, mood);
+      } else if (this.voiceEngine === 'auto') {
+        this.speakDeviceFallback(text, normalized, mood, color, interrupt);
+      }
+    });
+  }
+
+  auditionPieceVoice(pieceType: ChessPieceType, color: 'w' | 'b' = 'w'): string {
+    const line = pickPiecePhrase(pieceType, 'tauntEnemy') || `${pieceType} ready for battle!`;
+    const prevEnabled = this.enabled;
+    const prevVoices = this.voicesEnabled;
+    this.enabled = true;
+    this.voicesEnabled = true;
+    this.speakPieceLine(line, pieceType, 'taunt', color, true);
+    this.enabled = prevEnabled;
+    this.voicesEnabled = prevVoices;
+    return buildPieceSpeechConfig(line, pieceType, 'taunt', color).voice;
   }
 }
 
