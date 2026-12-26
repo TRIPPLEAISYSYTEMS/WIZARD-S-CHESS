@@ -298,12 +298,24 @@ export const THEME_PRESETS: ThemePreset[] = [
   },
 ];
 
+export function isLikelyMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+  const narrow = window.innerWidth <= 900;
+  const uaMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  return coarse || uaMobile || (narrow && 'ontouchstart' in window);
+}
+
+export function getDefaultGraphicsQuality(): GraphicsQuality {
+  return isLikelyMobileDevice() ? 'performance' : 'high';
+}
+
 export const DEFAULT_SETTINGS: WizardChessSettings = {
   aiLevelId: 5,
   aiMoveDelayMs: 550,
   themePresetId: 'gothic-sanctum',
   colors: { ...THEME_PRESETS[0].colors },
-  graphicsQuality: 'high',
+  graphicsQuality: getDefaultGraphicsQuality(),
   soundEnabled: true,
   pieceVoicesEnabled: true,
   voiceEngine: 'auto',
@@ -320,9 +332,16 @@ export function getAILevelById(id: number): AILevelConfig {
 }
 
 export function loadWizardSettings(): WizardChessSettings {
+  const defaultQuality = getDefaultGraphicsQuality();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS, colors: { ...DEFAULT_SETTINGS.colors } };
+    if (!raw) {
+      return {
+        ...DEFAULT_SETTINGS,
+        graphicsQuality: defaultQuality,
+        colors: { ...DEFAULT_SETTINGS.colors },
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<WizardChessSettings>;
     const aiLevel = getAILevelById(Number(parsed.aiLevelId) || DEFAULT_SETTINGS.aiLevelId);
     const preset = THEME_PRESETS.find((p) => p.id === parsed.themePresetId);
@@ -340,9 +359,10 @@ export function loadWizardSettings(): WizardChessSettings {
       graphicsQuality:
         parsed.graphicsQuality === 'performance' ||
         parsed.graphicsQuality === 'balanced' ||
-        parsed.graphicsQuality === 'battery_saver'
+        parsed.graphicsQuality === 'battery_saver' ||
+        parsed.graphicsQuality === 'high'
           ? parsed.graphicsQuality
-          : 'high',
+          : defaultQuality,
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       pieceVoicesEnabled: typeof parsed.pieceVoicesEnabled === 'boolean' ? parsed.pieceVoicesEnabled : true,
       voiceEngine:
@@ -357,7 +377,11 @@ export function loadWizardSettings(): WizardChessSettings {
         typeof parsed.confirmBeforeBlunder === 'boolean' ? parsed.confirmBeforeBlunder : true,
     };
   } catch {
-    return { ...DEFAULT_SETTINGS, colors: { ...DEFAULT_SETTINGS.colors } };
+    return {
+      ...DEFAULT_SETTINGS,
+      graphicsQuality: defaultQuality,
+      colors: { ...DEFAULT_SETTINGS.colors },
+    };
   }
 }
 

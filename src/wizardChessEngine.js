@@ -54,6 +54,11 @@ export function initWizardChess(engineCallbacks = {}) {
     const isAutomatedTest = Boolean(
       navigator.webdriver || new URLSearchParams(window.location.search).get('autotest') === '1'
     );
+    const isMobileDevice = Boolean(
+      typeof window !== 'undefined' &&
+        (window.matchMedia?.('(pointer: coarse)')?.matches ||
+          /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || ''))
+    );
     const isSoftwareGl = (() => {
       try {
         const gl = document.createElement('canvas').getContext('webgl2');
@@ -69,30 +74,47 @@ export function initWizardChess(engineCallbacks = {}) {
     })();
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
+      antialias: !isSoftwareGl && currentSettings.graphicsQuality !== 'battery_saver',
       powerPreference: 'high-performance',
       preserveDrawingBuffer: isAutomatedTest
     });
-    renderer.setSize(window.innerWidth, window.innerHeight);
+    function getViewportMetrics() {
+      const rect = container?.getBoundingClientRect?.();
+      const w = Math.max(1, Math.round(rect?.width || container?.clientWidth || window.innerWidth || 1));
+      const h = Math.max(1, Math.round(rect?.height || container?.clientHeight || window.innerHeight || 1));
+      return { width: w, height: h, aspect: w / h };
+    }
+
+    const initialVp = getViewportMetrics();
+    renderer.setSize(initialVp.width, initialVp.height, false);
     renderer.setPixelRatio(
       isSoftwareGl
         ? 1
         : Math.min(
             window.devicePixelRatio,
-            currentSettings.graphicsQuality === 'performance'
+            currentSettings.graphicsQuality === 'battery_saver' ||
+              currentSettings.graphicsQuality === 'performance'
               ? 1.0
               : currentSettings.graphicsQuality === 'balanced'
-                ? 1.5
-                : 2.0
+                ? isMobileDevice
+                  ? 1.25
+                  : 1.5
+                : isMobileDevice
+                  ? 1.5
+                  : 2.0
           )
     );
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.enabled =
+      !isSoftwareGl &&
+      currentSettings.graphicsQuality !== 'performance' &&
+      currentSettings.graphicsQuality !== 'battery_saver';
+    renderer.shadowMap.type = isMobileDevice ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = true;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.24;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
 
     renderer.domElement.addEventListener('webglcontextlost', (ev) => {
@@ -142,7 +164,20 @@ export function initWizardChess(engineCallbacks = {}) {
       scene.environmentIntensity = 0.24;
     }
 
-    const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.22, 65);
+    function computeResponsiveFov(aspect) {
+      const safeAspect = Math.max(0.32, Number(aspect) || 1);
+      if (safeAspect >= 1.15) return 40;
+      const minHalfHFovRad = THREE.MathUtils.degToRad(27);
+      const vFovRad = 2 * Math.atan(Math.tan(minHalfHFovRad) / safeAspect);
+      return Math.min(64, Math.max(40, THREE.MathUtils.radToDeg(vFovRad)));
+    }
+
+    const camera = new THREE.PerspectiveCamera(
+      computeResponsiveFov(initialVp.aspect),
+      initialVp.aspect,
+      0.22,
+      65
+    );
     camera.position.set(0, 2.22, 2.72);
 
     const orbitControls = new OrbitControls(camera, renderer.domElement);
@@ -152,6 +187,10 @@ export function initWizardChess(engineCallbacks = {}) {
     orbitControls.minPolarAngle = 0.05;
     orbitControls.minDistance = 0.95;
     orbitControls.maxDistance = 36.0;
+    orbitControls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN
+    };
     orbitControls.target.set(0, 0.85, -0.15);
     orbitControls.update();
 
@@ -261,8 +300,9 @@ export function initWizardChess(engineCallbacks = {}) {
     const keyLight = new THREE.DirectionalLight(0xfff0d6, 2.55);
     keyLight.position.set(3.8, 8.5, 4.2);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.width = 2048;
-    keyLight.shadow.mapSize.height = 2048;
+    const shadowRes = isMobileDevice || currentSettings.graphicsQuality !== 'high' ? 1024 : 2048;
+    keyLight.shadow.mapSize.width = shadowRes;
+    keyLight.shadow.mapSize.height = shadowRes;
     keyLight.shadow.camera.near = 1.0;
     keyLight.shadow.camera.far = 22.0;
     const d = 3.2;
@@ -878,7 +918,7 @@ export function initWizardChess(engineCallbacks = {}) {
     scene.add(impactFlashLight);
 
     // Floating Cathedral Candlelight Dust Motes & Embers
-    const MOTE_COUNT = isSoftwareGl ? 60 : 160;
+    const MOTE_COUNT = isSoftwareGl ? 60 : isMobileDevice ? 70 : 160;
     const motePositions = new Float32Array(MOTE_COUNT * 3);
     const motePhases = new Float32Array(MOTE_COUNT);
     for (let i = 0; i < MOTE_COUNT; i++) {
@@ -1061,12 +1101,37 @@ export function initWizardChess(engineCallbacks = {}) {
           : 'high';
       const isLowPower = q === 'performance' || q === 'battery_saver';
       if (!isSoftwareGl) {
-        const cap = q === 'battery_saver' ? 1.0 : q === 'performance' ? 1.0 : q === 'balanced' ? 1.5 : 2.0;
+        const cap =
+          q === 'battery_saver'
+            ? 1.0
+            : q === 'performance'
+              ? 1.0
+              : q === 'balanced'
+                ? isMobileDevice
+                  ? 1.25
+                  : 1.5
+                : isMobileDevice
+                  ? 1.5
+                  : 2.0;
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, cap));
         renderer.shadowMap.enabled = !isLowPower;
+        renderer.shadowMap.type =
+          isMobileDevice || q === 'balanced' ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
       } else if (q === 'battery_saver') {
         renderer.shadowMap.enabled = false;
       }
+      // Cull heavy per-pixel PointLights on mobile & low-power presets (analytic GI shader remains crisp)
+      const allowSideAisleLights = q === 'high' && !isMobileDevice;
+      for (let i = 0; i < windowPointLights.length; i++) {
+        if (i < 4) {
+          windowPointLights[i].visible = allowSideAisleLights;
+        } else {
+          windowPointLights[i].visible = q !== 'battery_saver';
+        }
+      }
+      southWinLight.visible = q !== 'battery_saver';
+      southFillLight.visible = q !== 'battery_saver';
+
       cathedralMotes.visible = !isLowPower;
       moteMat.opacity = q === 'high' ? 0.54 : 0.30;
       for (const sp of brazierGlowSprites) {
@@ -1413,9 +1478,11 @@ export function initWizardChess(engineCallbacks = {}) {
       });
       const charredEmberLogsShader = createCharredEmberLogsShader();
 
-      // 1. Load Native Full-Height Cathedral Environment (shifted by z = -0.65 so the Obsidian Altar is centered at 0, 0.7215, 0)
-      const maxAniso = renderer.capabilities.getMaxAnisotropy() || 8;
-      await new Promise((resolve) => {
+      // 1. Load Native Full-Height Cathedral + 6 Sculpted Piece GLBs in parallel for fast startup
+      const maxAniso = isMobileDevice
+        ? Math.min(4, renderer.capabilities.getMaxAnisotropy() || 4)
+        : renderer.capabilities.getMaxAnisotropy() || 8;
+      const cathedralPromise = new Promise((resolve) => {
         loadGltfModel('option8_cathedral').then(
           (gltf) => {
             const cathedralRoot = gltf.scene;
@@ -1572,40 +1639,43 @@ export function initWizardChess(engineCallbacks = {}) {
         );
       });
 
-      // 2. Load 6 Sculpted & Rigged Chess Piece Models (shared between White & Black with PBR materials)
-      for (const type of PIECE_TYPES) {
-        await new Promise((resolve) => {
-          loadGltfModel(`${type}_white`).then(
-            (gltf) => {
-              const toRemove = [];
-              gltf.scene.traverse((child) => {
-                const nm = child.name || '';
-                if (nm.includes('Icosphere') || nm.includes('glTF_not_exported')) {
-                  child.visible = false;
-                  toRemove.push(child);
+      // 2. Load 6 Sculpted & Rigged Chess Piece Models concurrently with the Cathedral
+      const piecePromises = PIECE_TYPES.map(
+        (type) =>
+          new Promise((resolve) => {
+            loadGltfModel(`${type}_white`).then(
+              (gltf) => {
+                const toRemove = [];
+                gltf.scene.traverse((child) => {
+                  const nm = child.name || '';
+                  if (nm.includes('Icosphere') || nm.includes('glTF_not_exported')) {
+                    child.visible = false;
+                    toRemove.push(child);
+                  }
+                });
+                for (const rem of toRemove) {
+                  if (rem.parent) rem.parent.remove(rem);
                 }
-              });
-              for (const rem of toRemove) {
-                if (rem.parent) rem.parent.remove(rem);
-              }
 
-              const tpl = {
-                scene: gltf.scene,
-                animations: gltf.animations || []
-              };
-              pieceTemplates[`${type}_w`] = tpl;
-              pieceTemplates[`${type}_b`] = tpl;
-              bumpProgress(`Summoned ${type.toUpperCase()} Statue...`);
-              resolve();
-            },
-            (err) => {
-              console.warn(`Piece load warning (${type}):`, err);
-              bumpProgress(`Loaded ${type}`);
-              resolve();
-            }
-          );
-        });
-      }
+                const tpl = {
+                  scene: gltf.scene,
+                  animations: gltf.animations || []
+                };
+                pieceTemplates[`${type}_w`] = tpl;
+                pieceTemplates[`${type}_b`] = tpl;
+                bumpProgress(`Summoned ${type.toUpperCase()} Statue...`);
+                resolve();
+              },
+              (err) => {
+                console.warn(`Piece load warning (${type}):`, err);
+                bumpProgress(`Loaded ${type}`);
+                resolve();
+              }
+            );
+          })
+      );
+
+      await Promise.all([cathedralPromise, ...piecePromises]);
 
       document.getElementById('loading-overlay')?.classList.add('hidden');
     }
@@ -1627,6 +1697,7 @@ export function initWizardChess(engineCallbacks = {}) {
     let playerColor = 'w';   // 'w' | 'b' | 'spectator'
     let aiAutoPlay = true;
     let aiTimer = null;
+    let isMenuPaused = false;
 
     // Multiplayer State
     let roomCode = null;
@@ -1673,19 +1744,41 @@ export function initWizardChess(engineCallbacks = {}) {
       };
     }
 
+    function framePoseForViewport(basePos, baseTarget, maxPortraitScale = 2.08) {
+      const { aspect, height } = getViewportMetrics();
+      const pos = basePos.clone();
+      const target = baseTarget.clone();
+      if (aspect < 1.08) {
+        const refHalfTan = Math.tan(THREE.MathUtils.degToRad(20)) * 1.54;
+        const curHalfTan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * aspect;
+        const distScale = Math.min(maxPortraitScale, Math.max(1.0, refHalfTan / Math.max(0.14, curHalfTan)));
+        const offset = pos.clone().sub(target).multiplyScalar(distScale);
+        offset.y += (distScale - 1.0) * 0.36;
+        pos.copy(target).add(offset);
+      } else if (height < 520 && aspect > 1.7) {
+        const offset = pos.clone().sub(target).multiplyScalar(1.06);
+        offset.y += 0.12;
+        pos.copy(target).add(offset);
+      }
+      clampPointToCathedralRoom(pos, false);
+      return { pos, target };
+    }
+
     function setCameraForSide(color, immediate = false) {
       // White sits at +Z looking toward -Z (across the Obsidian Altar down the Cathedral Nave & Rose Window)
       // Black sits at -Z looking toward +Z (across the Obsidian Altar toward the South Narthex Royal Amber Triptych)
       const zSign = color === 'b' ? -1 : 1;
-      const desiredPos = new THREE.Vector3(0, 2.22, zSign * 2.72);
-      const desiredTarget = new THREE.Vector3(0, 0.85, zSign * -0.15);
+      const framed = framePoseForViewport(
+        new THREE.Vector3(0, 2.22, zSign * 2.72),
+        new THREE.Vector3(0, 0.85, zSign * -0.15)
+      );
       if (immediate) {
         activeCamTransition = null;
-        camera.position.copy(desiredPos);
-        orbitControls.target.copy(desiredTarget);
+        camera.position.copy(framed.pos);
+        orbitControls.target.copy(framed.target);
         flushOrbitControlsDamping();
       } else {
-        smoothCameraTo(desiredPos, desiredTarget, 0.8);
+        smoothCameraTo(framed.pos, framed.target, 0.8);
       }
     }
 
@@ -1876,7 +1969,9 @@ export function initWizardChess(engineCallbacks = {}) {
         pgnText: buildFormattedPGN(moveHistory),
         inspectingPly,
         canUndo: !isAnimatingMove && moveHistory.length > 0 && currentSettings.aiLevelId <= 6 && gameMode === 'single',
-        pendingVoiceMove
+        pendingVoiceMove,
+        playerColor,
+        gameOver
       };
     }
 
@@ -3667,6 +3762,7 @@ export function initWizardChess(engineCallbacks = {}) {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      if (isMenuPaused) return;
       if (gameOver || isAnimatingMove || preMoveHighlightTask || inspectingPly !== null) return;
       if (scriptedGameActive) return;
       if (gameMode !== 'single' || !aiAutoPlay) return;
@@ -4720,7 +4816,8 @@ export function initWizardChess(engineCallbacks = {}) {
 
     renderer.domElement.addEventListener('pointerup', (e) => {
       const moveDist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-      if (moveDist > 6) return;
+      const tapTolerance = e.pointerType === 'touch' ? 16 : 8;
+      if (moveDist > tapTolerance) return;
       if (isAnimatingMove || gameOver || inspectingPly !== null) return;
 
       // Enforce turn ownership in Multiplayer, and in Single Player only block while AI auto-move timer is actively pending
@@ -5176,7 +5273,12 @@ export function initWizardChess(engineCallbacks = {}) {
         }
         setActiveCamButton('btn-cam-top');
         const zSign = overheadCamSide === 'b' ? -1 : 1;
-        smoothCameraTo(new THREE.Vector3(0, 6.85, zSign * 3.65), new THREE.Vector3(0, 0.78, 0), 0.75);
+        const framedTop = framePoseForViewport(
+          new THREE.Vector3(0, 6.85, zSign * 3.65),
+          new THREE.Vector3(0, 0.78, 0),
+          1.26
+        );
+        smoothCameraTo(framedTop.pos, framedTop.target, 0.75);
       } else if (preset === 'side') {
         const wasSideActive = document.getElementById('btn-cam-side')?.classList.contains('active');
         if (wasSideActive) {
@@ -5186,7 +5288,12 @@ export function initWizardChess(engineCallbacks = {}) {
         }
         setActiveCamButton('btn-cam-side');
         const xSign = sideCamSide === 'west' ? -1 : 1;
-        smoothCameraTo(new THREE.Vector3(xSign * 2.85, 1.85, 0), new THREE.Vector3(0, 0.84, 0), 0.75);
+        const framedSide = framePoseForViewport(
+          new THREE.Vector3(xSign * 2.85, 1.85, 0),
+          new THREE.Vector3(0, 0.84, 0),
+          1.55
+        );
+        smoothCameraTo(framedSide.pos, framedSide.target, 0.75);
       } else if (preset === 'wide') {
         const wasWideActive = document.getElementById('btn-cam-wide')?.classList.contains('active');
         if (wasWideActive) {
@@ -5197,10 +5304,20 @@ export function initWizardChess(engineCallbacks = {}) {
         setActiveCamButton('btn-cam-wide');
         if (cathedralWideSide === 'south') {
           // Black's wide Cathedral perspective looking South toward the Narthex Triptych (chessboard centered in frame)
-          smoothCameraTo(new THREE.Vector3(0, 2.55, -6.65), new THREE.Vector3(0, 1.95, 2.50), 0.85);
+          const framedWide = framePoseForViewport(
+            new THREE.Vector3(0, 2.55, -6.65),
+            new THREE.Vector3(0, 1.95, 2.50),
+            1.28
+          );
+          smoothCameraTo(framedWide.pos, framedWide.target, 0.85);
         } else {
           // White's wide Cathedral perspective looking North toward the Rose Window (chessboard centered in frame)
-          smoothCameraTo(new THREE.Vector3(0, 2.55, 6.65), new THREE.Vector3(0, 1.95, -2.50), 0.85);
+          const framedWide = framePoseForViewport(
+            new THREE.Vector3(0, 2.55, 6.65),
+            new THREE.Vector3(0, 1.95, -2.50),
+            1.28
+          );
+          smoothCameraTo(framedWide.pos, framedWide.target, 0.85);
         }
       } else if (preset === 'white_backdrop') {
         smoothCameraTo(new THREE.Vector3(0, 2.35, -3.10), new THREE.Vector3(0, 2.20, 8.50), 0.85);
@@ -5420,6 +5537,26 @@ export function initWizardChess(engineCallbacks = {}) {
       setDuelCameraMode: (mode) => applyWizardSettings({ duelCameraMode: mode }),
       setSoundEnabled: (enabled) => applyWizardSettings({ soundEnabled: Boolean(enabled) }),
       setPieceVoicesEnabled: (enabled) => applyWizardSettings({ pieceVoicesEnabled: Boolean(enabled) }),
+      setMenuMode: (paused) => {
+        const nextPaused = Boolean(paused);
+        if (isMenuPaused === nextPaused) return;
+        isMenuPaused = nextPaused;
+        if (isMenuPaused) {
+          if (aiTimer) {
+            clearTimeout(aiTimer);
+            aiTimer = null;
+          }
+        } else {
+          maybeScheduleAIMove();
+        }
+      },
+      getMatchMeta: () => ({
+        moveCount: moveHistory.length,
+        currentTurn,
+        playerColor,
+        gameOver,
+        isAnimatingMove,
+      }),
       undoLastPlayerTurn,
       inspectHistoryPly,
       exitHistoryInspect,
@@ -5822,12 +5959,34 @@ export function initWizardChess(engineCallbacks = {}) {
     // Main Animation Loop
     // =========================================================================
     let elapsedTotal = 0;
+    let sceneFrameTick = 0;
+    let lastShadowBumpMs = 0;
+    let lastMenuRenderMs = 0;
     function stepScene(dt, doRender = true) {
       elapsedTotal += dt;
+      sceneFrameTick++;
       const prevCamPos = camera.position.clone();
 
-      for (const mixer of activeMixers) {
-        mixer.update(dt);
+      const q = currentSettings.graphicsQuality;
+      const activeCombatOrMove =
+        isAnimatingMove || activeMoveTweens.length > 0 || checkmateState.active;
+      if (activeCombatOrMove) {
+        for (const mixer of activeMixers) {
+          mixer.update(dt);
+        }
+      } else if (q !== 'battery_saver') {
+        const updateEvery = q === 'performance' || isMobileDevice ? 2 : 1;
+        if (updateEvery === 1) {
+          for (const mixer of activeMixers) {
+            mixer.update(dt);
+          }
+        } else {
+          const parity = sceneFrameTick % 2;
+          const scaledDt = dt * 2;
+          for (let i = parity; i < activeMixers.length; i += 2) {
+            activeMixers[i].update(scaledDt);
+          }
+        }
       }
 
       // Feature 3c: Advance pre-move piece selection & valid-squares highlight beat before executing scripted move
@@ -6111,7 +6270,22 @@ export function initWizardChess(engineCallbacks = {}) {
       // Project 3D speech bubbles to viewport coordinates
       updateProjectedCallouts(dt);
 
-      if (isAnimatingMove || activeMoveTweens.length > 0 || shatterDebris.length > 0 || activeVisualFX.length > 0 || checkmateState.active || threatenedTargets.size > 0 || activeCheerPieces.size > 0) {
+      const nowMs = performance.now();
+      if (
+        isAnimatingMove ||
+        activeMoveTweens.length > 0 ||
+        shatterDebris.length > 0 ||
+        activeVisualFX.length > 0 ||
+        checkmateState.active
+      ) {
+        if (!isMobileDevice || sceneFrameTick % 2 === 0) {
+          renderer.shadowMap.needsUpdate = true;
+        }
+      } else if (
+        (threatenedTargets.size > 0 || activeCheerPieces.size > 0) &&
+        nowMs - lastShadowBumpMs > 110
+      ) {
+        lastShadowBumpMs = nowMs;
         renderer.shadowMap.needsUpdate = true;
       }
 
@@ -6151,6 +6325,14 @@ export function initWizardChess(engineCallbacks = {}) {
 
     function animate() {
       if (manualStepMode) return;
+      const now = performance.now();
+      if (isMenuPaused && lastMenuRenderMs > 0 && now - lastMenuRenderMs < 85) {
+        if (!navigator.webdriver && !manualStepMode) {
+          requestAnimationFrame(animate);
+        }
+        return;
+      }
+      if (isMenuPaused) lastMenuRenderMs = now;
       const dt = Math.min(clock.getDelta(), 0.1);
       stepScene(dt || 0.016, true);
       if (!navigator.webdriver && !manualStepMode) {
@@ -6159,11 +6341,34 @@ export function initWizardChess(engineCallbacks = {}) {
       }
     }
 
-    window.addEventListener('resize', () => {
-      camera.aspect = window.innerWidth / window.innerHeight;
+    let lastAspectBucket = initialVp.aspect < 1 ? 'portrait' : 'landscape';
+    function syncViewportSize() {
+      const vp = getViewportMetrics();
+      camera.aspect = vp.aspect;
+      camera.fov = computeResponsiveFov(vp.aspect);
       camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setSize(vp.width, vp.height, false);
+      const nextBucket = vp.aspect < 1 ? 'portrait' : 'landscape';
+      if (nextBucket !== lastAspectBucket) {
+        lastAspectBucket = nextBucket;
+        if (!isAnimatingMove && !activeDuelSavedCam) {
+          setCameraForSide(playerCamSide || playerColor || 'w', false);
+        }
+      }
+      if (isMenuPaused) {
+        renderer.render(scene, camera);
+      }
+    }
+
+    window.addEventListener('resize', syncViewportSize);
+    window.addEventListener('orientationchange', () => {
+      window.setTimeout(syncViewportSize, 120);
     });
+    window.visualViewport?.addEventListener('resize', syncViewportSize);
+    if (typeof ResizeObserver === 'function' && container) {
+      const ro = new ResizeObserver(syncViewportSize);
+      ro.observe(container);
+    }
 
 
     // Startup sequence (Standalone Single-Player AI Studio Applet)

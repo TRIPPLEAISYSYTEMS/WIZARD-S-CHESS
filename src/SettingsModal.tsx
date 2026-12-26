@@ -399,7 +399,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="app-control-row">
                   <div>
                     <div className="app-control-title">Graphics Quality</div>
-                    <div className="app-control-desc">Battery Saver caps DPR at 1x and disables shadows, bloom &amp; dust motes</div>
+                    <div className="app-control-desc">Fast is tuned for smooth 60 FPS on phones; Battery disables shadows &amp; motes</div>
                   </div>
                   <div className="segmented-control">
                     {(['high', 'balanced', 'performance', 'battery_saver'] as GraphicsQuality[]).map((q) => (
