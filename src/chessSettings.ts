@@ -1,0 +1,348 @@
+export type PieceFinish = 'stone' | 'marble' | 'metallic';
+export type GraphicsQuality = 'high' | 'balanced' | 'performance';
+export type DuelCameraMode = 'cinematic' | 'subtle' | 'off';
+
+export interface AILevelConfig {
+  id: number;
+  slug: string;
+  name: string;
+  elo: number;
+  tagline: string;
+  depth: number;
+  quiescenceDepth: number;
+  blunderRate: number;
+  noiseCp: number;
+  timeBudgetMs: number;
+  maxNodes: number;
+}
+
+export interface ThemeColors {
+  lightPiece: string;
+  darkPiece: string;
+  lightFinish: PieceFinish;
+  darkFinish: PieceFinish;
+  lightSquare: string;
+  darkSquare: string;
+  trimMetal: string;
+  flameAccent: string;
+  ambientTint: string;
+  fogColor: string;
+  uiAccent: string;
+}
+
+export interface ThemePreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  colors: ThemeColors;
+}
+
+export interface WizardChessSettings {
+  aiLevelId: number;
+  themePresetId: string;
+  colors: ThemeColors;
+  graphicsQuality: GraphicsQuality;
+  soundEnabled: boolean;
+  pieceVoicesEnabled: boolean;
+  duelCameraMode: DuelCameraMode;
+}
+
+export const AI_LEVELS: AILevelConfig[] = [
+  {
+    id: 1,
+    slug: 'beginner',
+    name: 'Beginner',
+    elo: 400,
+    tagline: 'Learns basic captures with frequent openings for you',
+    depth: 1,
+    quiescenceDepth: 0,
+    blunderRate: 0.42,
+    noiseCp: 240,
+    timeBudgetMs: 40,
+    maxNodes: 250,
+  },
+  {
+    id: 2,
+    slug: 'casual',
+    name: 'Casual',
+    elo: 650,
+    tagline: 'Spots immediate threats while leaving tactical chances',
+    depth: 1,
+    quiescenceDepth: 1,
+    blunderRate: 0.24,
+    noiseCp: 130,
+    timeBudgetMs: 60,
+    maxNodes: 600,
+  },
+  {
+    id: 3,
+    slug: 'novice',
+    name: 'Novice',
+    elo: 900,
+    tagline: 'Defends loose pieces and looks one reply ahead',
+    depth: 2,
+    quiescenceDepth: 1,
+    blunderRate: 0.12,
+    noiseCp: 75,
+    timeBudgetMs: 90,
+    maxNodes: 1500,
+  },
+  {
+    id: 4,
+    slug: 'apprentice',
+    name: 'Apprentice',
+    elo: 1150,
+    tagline: 'Fights for central squares with solid piece placement',
+    depth: 2,
+    quiescenceDepth: 2,
+    blunderRate: 0.05,
+    noiseCp: 38,
+    timeBudgetMs: 120,
+    maxNodes: 3500,
+  },
+  {
+    id: 5,
+    slug: 'tactician',
+    name: 'Tactician',
+    elo: 1400,
+    tagline: 'Calculates forks, pins, and sharp combinations',
+    depth: 3,
+    quiescenceDepth: 2,
+    blunderRate: 0.0,
+    noiseCp: 20,
+    timeBudgetMs: 180,
+    maxNodes: 9000,
+  },
+  {
+    id: 6,
+    slug: 'knight',
+    name: 'Knight',
+    elo: 1650,
+    tagline: 'Disciplined positional play with active piece pressure',
+    depth: 3,
+    quiescenceDepth: 3,
+    blunderRate: 0.0,
+    noiseCp: 10,
+    timeBudgetMs: 240,
+    maxNodes: 18000,
+  },
+  {
+    id: 7,
+    slug: 'master',
+    name: 'Master',
+    elo: 1900,
+    tagline: 'Punishes inaccuracies with deep exchange evaluation',
+    depth: 3,
+    quiescenceDepth: 4,
+    blunderRate: 0.0,
+    noiseCp: 5,
+    timeBudgetMs: 320,
+    maxNodes: 32000,
+  },
+  {
+    id: 8,
+    slug: 'international-master',
+    name: 'International Master',
+    elo: 2150,
+    tagline: 'Strong strategic foresight and endgame king activity',
+    depth: 4,
+    quiescenceDepth: 4,
+    blunderRate: 0.0,
+    noiseCp: 2,
+    timeBudgetMs: 420,
+    maxNodes: 55000,
+  },
+  {
+    id: 9,
+    slug: 'grandmaster',
+    name: 'Grandmaster',
+    elo: 2400,
+    tagline: 'Relentless deep pruning and surgical endgame technique',
+    depth: 4,
+    quiescenceDepth: 5,
+    blunderRate: 0.0,
+    noiseCp: 0,
+    timeBudgetMs: 560,
+    maxNodes: 85000,
+  },
+  {
+    id: 10,
+    slug: 'champion',
+    name: 'Champion',
+    elo: 2650,
+    tagline: 'Maximum Sanctum strength with deep tactical precision',
+    depth: 5,
+    quiescenceDepth: 6,
+    blunderRate: 0.0,
+    noiseCp: 0,
+    timeBudgetMs: 780,
+    maxNodes: 130000,
+  },
+];
+
+export const THEME_PRESETS: ThemePreset[] = [
+  {
+    id: 'gothic-sanctum',
+    name: 'Gothic Sanctum',
+    subtitle: 'Warm candlelight, alabaster ivory & obsidian',
+    colors: {
+      lightPiece: '#e6dfd0',
+      darkPiece: '#222630',
+      lightFinish: 'marble',
+      darkFinish: 'stone',
+      lightSquare: '#dcd3c2',
+      darkSquare: '#14171f',
+      trimMetal: '#d4af37',
+      flameAccent: '#ff8e32',
+      ambientTint: '#9bc4ff',
+      fogColor: '#080b14',
+      uiAccent: '#d4af37',
+    },
+  },
+  {
+    id: 'moonlit-abbey',
+    name: 'Moonlit Abbey',
+    subtitle: 'Silver moonlight, frost marble & midnight slate',
+    colors: {
+      lightPiece: '#eef3f8',
+      darkPiece: '#273142',
+      lightFinish: 'marble',
+      darkFinish: 'marble',
+      lightSquare: '#cfd9e6',
+      darkSquare: '#18212e',
+      trimMetal: '#c6d1de',
+      flameAccent: '#74b9ff',
+      ambientTint: '#b4d4ff',
+      fogColor: '#08101c',
+      uiAccent: '#8ec5ff',
+    },
+  },
+  {
+    id: 'obsidian-forge',
+    name: 'Obsidian Forge',
+    subtitle: 'Ember-forged bronze, charcoal steel & basalt',
+    colors: {
+      lightPiece: '#d6a468',
+      darkPiece: '#1b1718',
+      lightFinish: 'metallic',
+      darkFinish: 'stone',
+      lightSquare: '#8e6b4f',
+      darkSquare: '#141012',
+      trimMetal: '#e07a38',
+      flameAccent: '#ff5722',
+      ambientTint: '#ff9e64',
+      fogColor: '#120908',
+      uiAccent: '#f58442',
+    },
+  },
+  {
+    id: 'emerald-cloister',
+    name: 'Emerald Cloister',
+    subtitle: 'Verdigris stone, sage jade & walnut marble',
+    colors: {
+      lightPiece: '#d7e6d6',
+      darkPiece: '#1a2d26',
+      lightFinish: 'marble',
+      darkFinish: 'marble',
+      lightSquare: '#b9ccb9',
+      darkSquare: '#15251f',
+      trimMetal: '#c9a653',
+      flameAccent: '#3fd498',
+      ambientTint: '#8fe3bf',
+      fogColor: '#07120e',
+      uiAccent: '#52d19c',
+    },
+  },
+  {
+    id: 'royal-ivory',
+    name: 'Royal Ivory & Gold',
+    subtitle: 'Sunlit limestone, pearl ivory & burnished gold',
+    colors: {
+      lightPiece: '#f4ecdb',
+      darkPiece: '#3a2a24',
+      lightFinish: 'marble',
+      darkFinish: 'marble',
+      lightSquare: '#eae0cc',
+      darkSquare: '#33251f',
+      trimMetal: '#e6be4c',
+      flameAccent: '#ffb84d',
+      ambientTint: '#ffe8bf',
+      fogColor: '#130f0b',
+      uiAccent: '#f0c44d',
+    },
+  },
+  {
+    id: 'frost-citadel',
+    name: 'Frost Citadel',
+    subtitle: 'Glacial quartz, sapphire stone & platinum',
+    colors: {
+      lightPiece: '#e1f2f7',
+      darkPiece: '#1a2c47',
+      lightFinish: 'marble',
+      darkFinish: 'metallic',
+      lightSquare: '#cce2eb',
+      darkSquare: '#16253b',
+      trimMetal: '#9fd8eb',
+      flameAccent: '#5ce1e6',
+      ambientTint: '#9de5f5',
+      fogColor: '#07111a',
+      uiAccent: '#63d7eb',
+    },
+  },
+];
+
+export const DEFAULT_SETTINGS: WizardChessSettings = {
+  aiLevelId: 5,
+  themePresetId: 'gothic-sanctum',
+  colors: { ...THEME_PRESETS[0].colors },
+  graphicsQuality: 'high',
+  soundEnabled: true,
+  pieceVoicesEnabled: true,
+  duelCameraMode: 'cinematic',
+};
+
+const STORAGE_KEY = 'wizard_chess_settings_v1';
+
+export function getAILevelById(id: number): AILevelConfig {
+  return AI_LEVELS.find((lvl) => lvl.id === id) || AI_LEVELS[4];
+}
+
+export function loadWizardSettings(): WizardChessSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS, colors: { ...DEFAULT_SETTINGS.colors } };
+    const parsed = JSON.parse(raw) as Partial<WizardChessSettings>;
+    const aiLevel = getAILevelById(Number(parsed.aiLevelId) || DEFAULT_SETTINGS.aiLevelId);
+    const preset = THEME_PRESETS.find((p) => p.id === parsed.themePresetId);
+    const baseColors = preset ? preset.colors : DEFAULT_SETTINGS.colors;
+
+    return {
+      aiLevelId: aiLevel.id,
+      themePresetId: parsed.themePresetId || DEFAULT_SETTINGS.themePresetId,
+      colors: {
+        ...baseColors,
+        ...(parsed.colors || {}),
+      },
+      graphicsQuality:
+        parsed.graphicsQuality === 'performance' || parsed.graphicsQuality === 'balanced'
+          ? parsed.graphicsQuality
+          : 'high',
+      soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
+      pieceVoicesEnabled: typeof parsed.pieceVoicesEnabled === 'boolean' ? parsed.pieceVoicesEnabled : true,
+      duelCameraMode:
+        parsed.duelCameraMode === 'subtle' || parsed.duelCameraMode === 'off'
+          ? parsed.duelCameraMode
+          : 'cinematic',
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS, colors: { ...DEFAULT_SETTINGS.colors } };
+  }
+}
+
+export function saveWizardSettings(settings: WizardChessSettings): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors in restricted webviews
+  }
+}

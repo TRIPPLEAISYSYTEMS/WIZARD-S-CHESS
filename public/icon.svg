@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="40%" r="70%">
+      <stop offset="0%" stop-color="#151b2c" />
+      <stop offset="100%" stop-color="#080b14" />
+    </radialGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fff1b8" />
+      <stop offset="48%" stop-color="#d4af37" />
+      <stop offset="100%" stop-color="#9c781d" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)" />
+  <rect x="26" y="26" width="460" height="460" rx="74" fill="none" stroke="url(#gold)" stroke-opacity="0.35" stroke-width="6" />
+  <!-- Crown Cross -->
+  <rect x="242" y="82" width="28" height="66" rx="4" fill="url(#gold)" />
+  <rect x="223" y="100" width="66" height="26" rx="4" fill="url(#gold)" />
+  <!-- Gothic Crown Spires -->
+  <path d="M138 332 L118 188 L194 238 L256 156 L318 238 L394 188 L374 332 Z" fill="url(#gold)" />
+  <!-- Pedestal Band -->
+  <rect x="128" y="346" width="256" height="32" rx="8" fill="url(#gold)" />
+  <rect x="108" y="390" width="296" height="36" rx="10" fill="url(#gold)" />
+  <!-- Subtle Checkered Crest -->
+  <rect x="196" y="274" width="30" height="30" fill="#080b14" fill-opacity="0.45" />
+  <rect x="256" y="274" width="30" height="30" fill="#080b14" fill-opacity="0.45" />
+</svg>
