@@ -93,6 +93,9 @@ test('Piece phrase library, per-piece voice personas, and TTS server endpoint ar
   assert.ok(parserSrc.includes("'confirm_pending'"), 'Missing confirm_pending voice action');
   assert.ok(soundSrc.includes('playFormantVocalCue'), 'Missing procedural vocal bank fallback in soundFX.ts');
   assert.ok(soundSrc.includes('setVoiceDucking'), 'Missing voice ducking control in soundFX.ts');
+  assert.ok(soundSrc.includes('isSpeechActive'), 'Missing active speech completion tracking in soundFX.ts');
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'src/wizardChessEngine.js'), 'utf-8');
+  assert.ok(engineSrc.includes('preSpeechDone') && engineSrc.includes('preStrikeDone'), 'Missing pre-move/pre-strike speech completion wait in wizardChessEngine.js');
   assert.ok(serverSrc.includes('/api/tts'), 'Missing /api/tts endpoint in server.ts');
 });
 

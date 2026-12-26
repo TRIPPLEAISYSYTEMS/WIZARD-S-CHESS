@@ -2995,9 +2995,6 @@ export function initWizardChess(engineCallbacks = {}) {
       const dirX = dx / dist;
       const dirZ = dz / dist;
       const moveHeading = Math.atan2(dx, dz);
-      piece.mesh.rotation.y = moveHeading;
-      playPieceClip(piece, 'Move', true, 0.10);
-      soundFX.playStoneSlide();
 
       // Detect Castling (King moves 2 files horizontally: e1->g1/c1 or e8->g8/c8) and animate the Rook simultaneously
       const isCastling = piece.type === 'king' && fromR === toR && Math.abs(toC - fromC) === 2;
@@ -3006,12 +3003,6 @@ export function initWizardChess(engineCallbacks = {}) {
       const castleRook = isCastling ? boardState[fromR][castleRookFromC] : null;
       const castleRookStartPos = castleRook ? boardToWorld(fromR, castleRookFromC) : null;
       const castleRookEndPos = castleRook ? boardToWorld(fromR, castleRookToC) : null;
-      if (castleRook && castleRook.mesh) {
-        const rDx = castleRookEndPos.x - castleRookStartPos.x;
-        const rDz = castleRookEndPos.z - castleRookStartPos.z;
-        castleRook.mesh.rotation.y = Math.atan2(rDx, rDz);
-        playPieceClip(castleRook, 'Move', true, 0.10);
-      }
 
       // Defending enemy statue turns to face the incoming attacker, trembles violently, screams & begs right before the strike!
       if (isCapture && captured && captured.mesh) {
@@ -3027,8 +3018,35 @@ export function initWizardChess(engineCallbacks = {}) {
           captured,
           'beg',
           pickPiecePhrase(captured.type, 'begAndScream'),
-          { duration: 2.35, speak: true, interrupt: true }
+          { duration: 3.3, speak: true, interrupt: true }
         );
+      }
+
+      const canWaitForSpeech =
+        typeof navigator !== 'undefined' &&
+        !navigator.webdriver &&
+        !manualStepMode &&
+        currentSettings.soundEnabled !== false &&
+        currentSettings.pieceVoicesEnabled !== false;
+      const shouldWaitPreSpeech = canWaitForSpeech && (isCapture || soundFX.isSpeechActive());
+
+      let strideStarted = false;
+      function beginPieceStride() {
+        if (strideStarted) return;
+        strideStarted = true;
+        piece.mesh.rotation.y = moveHeading;
+        playPieceClip(piece, 'Move', true, 0.10);
+        soundFX.playStoneSlide();
+        if (castleRook && castleRook.mesh) {
+          const rDx = castleRookEndPos.x - castleRookStartPos.x;
+          const rDz = castleRookEndPos.z - castleRookStartPos.z;
+          castleRook.mesh.rotation.y = Math.atan2(rDx, rDz);
+          playPieceClip(castleRook, 'Move', true, 0.10);
+        }
+      }
+
+      if (!shouldWaitPreSpeech) {
+        beginPieceStride();
       }
 
       // Full Concrete Standoff Distance for Melee Strike (0.36m for multi-square captures, scaled to 0.76*dist for 1-square captures so attacker always steps forward)
@@ -3350,6 +3368,15 @@ export function initWizardChess(engineCallbacks = {}) {
       }
 
       let elapsed = 0;
+      let preSpeechDone = !shouldWaitPreSpeech;
+      let preSpeechSimElapsed = 0;
+      let preSpeechCamS = 0;
+      const preSpeechStartWallMs = performance.now();
+      const preSpeechMinMs = isCapture ? 650 : 250;
+      const preSpeechMaxMs = 5000;
+      let preStrikeHoldSim = 0;
+      let preStrikeStartWallMs = 0;
+      let preStrikeDone = !(canWaitForSpeech && isCapture);
       let attackAnimStarted = false;
       let tauntTriggered = false;
       let slashArcSpawned = false;
@@ -3415,7 +3442,101 @@ export function initWizardChess(engineCallbacks = {}) {
       }
 
       function stepMove(dt) {
-        elapsed += dt;
+        // Hold movement while active speech (fear / begging / selection dialogue) finishes
+        if (!preSpeechDone) {
+          preSpeechSimElapsed += dt;
+          const wallWaitMs = performance.now() - preSpeechStartWallMs;
+          const speechStillPlaying = canWaitForSpeech && soundFX.isSpeechActive();
+
+          // Smoothly face the target while waiting for speech to finish
+          const dYaw = ((moveHeading - piece.mesh.rotation.y + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+          piece.mesh.rotation.y += dYaw * Math.min(1, dt * 8);
+
+          if (isCapture && captured && captured.mesh) {
+            const terrorT = preSpeechSimElapsed;
+            const shakeAmp = 0.008;
+            captured.mesh.position.set(
+              endPos.x + dirX * 0.014 + Math.sin(terrorT * 58) * shakeAmp,
+              BOARD_SURFACE_Y,
+              endPos.z + dirZ * 0.014 + Math.cos(terrorT * 53) * shakeAmp
+            );
+            const leanAway = 0.09;
+            captured.mesh.rotation.set(
+              -Math.cos(defenderBaseYaw) * leanAway + Math.sin(terrorT * 46) * 0.035,
+              defenderBaseYaw + Math.sin(terrorT * 42) * 0.09,
+              Math.sin(defenderBaseYaw) * leanAway + Math.cos(terrorT * 40) * 0.035
+            );
+            if (useDuelCam) {
+              preSpeechCamS = Math.min(0.16, (preSpeechSimElapsed / 0.85) * 0.16);
+              evalQuadraticBezier(camera.position, savedCamPos, duelCamMid, duelCamClose, preSpeechCamS);
+              evalQuadraticBezier(orbitControls.target, savedTarget, duelTargetStart, duelTargetEnd, preSpeechCamS);
+              camera.lookAt(orbitControls.target);
+            }
+          }
+
+          const minBeatMet = wallWaitMs >= preSpeechMinMs || preSpeechSimElapsed * 1000 >= preSpeechMinMs;
+          const maxCapHit = wallWaitMs >= preSpeechMaxMs || preSpeechSimElapsed * 1000 >= preSpeechMaxMs;
+          if (maxCapHit || (!speechStillPlaying && minBeatMet)) {
+            preSpeechDone = true;
+            beginPieceStride();
+            if (isCapture && !tauntTriggered) {
+              tauntTriggered = true;
+              triggerPieceDialogue(
+                piece,
+                'taunt',
+                pickPiecePhrase(piece.type, 'tauntEnemy'),
+                { duration: 2.5, speak: true, interrupt: false }
+              );
+            }
+          }
+          return false;
+        }
+
+        if (!strideStarted) {
+          beginPieceStride();
+        }
+
+        // Wait briefly in melee standoff if attacker's taunt speech is still finishing before swinging the blade
+        const prevElapsed = elapsed;
+        let nextElapsed = prevElapsed + dt;
+        if (isCapture && !preStrikeDone && prevElapsed <= tApproach && nextElapsed > tApproach) {
+          if (preStrikeStartWallMs === 0) {
+            preStrikeStartWallMs = performance.now();
+          }
+          const holdWallMs = performance.now() - preStrikeStartWallMs;
+          preStrikeHoldSim += dt;
+          const stillSpeakingTaunt = canWaitForSpeech && soundFX.isSpeechActive();
+          const holdTimedOut = holdWallMs >= 2600 || preStrikeHoldSim * 1000 >= 2600;
+          if (stillSpeakingTaunt && !holdTimedOut) {
+            elapsed = tApproach;
+            applyConcreteTrajectory(1, startPos, strikePos);
+            if (useDuelCam) {
+              const uActive = Math.min(1, elapsed / tStrikeDone);
+              const sRaw = 0.36 * uActive + 0.64 * easeInOutCubic(uActive);
+              const sActive = preSpeechCamS + (1 - preSpeechCamS) * sRaw;
+              evalQuadraticBezier(camera.position, savedCamPos, duelCamMid, duelCamClose, sActive);
+              evalQuadraticBezier(orbitControls.target, savedTarget, duelTargetStart, duelTargetEnd, sActive);
+              camera.lookAt(orbitControls.target);
+            }
+            if (captured && captured.mesh) {
+              const tHold = elapsed + preStrikeHoldSim;
+              captured.mesh.position.set(
+                endPos.x + dirX * 0.02 + Math.sin(tHold * 62) * 0.01,
+                BOARD_SURFACE_Y,
+                endPos.z + dirZ * 0.02 + Math.cos(tHold * 57) * 0.01
+              );
+              captured.mesh.rotation.set(
+                -Math.cos(defenderBaseYaw) * 0.13 + Math.sin(tHold * 50) * 0.04,
+                defenderBaseYaw + Math.sin(tHold * 46) * 0.1,
+                Math.sin(defenderBaseYaw) * 0.13 + Math.cos(tHold * 43) * 0.04
+              );
+            }
+            return false;
+          }
+          preStrikeDone = true;
+        }
+
+        elapsed = nextElapsed;
 
         if (!isCapture) {
           const u = Math.min(1, elapsed / totalDuration);
@@ -3452,7 +3573,8 @@ export function initWizardChess(engineCallbacks = {}) {
         if (elapsed <= tStrikeDone) {
           if (useDuelCam) {
             const uActive = Math.min(1, elapsed / tStrikeDone);
-            const sActive = 0.36 * uActive + 0.64 * easeInOutCubic(uActive);
+            const sRaw = 0.36 * uActive + 0.64 * easeInOutCubic(uActive);
+            const sActive = preSpeechCamS + (1 - preSpeechCamS) * sRaw;
             evalQuadraticBezier(camera.position, savedCamPos, duelCamMid, duelCamClose, sActive);
             evalQuadraticBezier(orbitControls.target, savedTarget, duelTargetStart, duelTargetEnd, sActive);
           }
@@ -3467,7 +3589,7 @@ export function initWizardChess(engineCallbacks = {}) {
                 piece,
                 'taunt',
                 pickPiecePhrase(piece.type, 'tauntEnemy'),
-                { duration: 2.0, speak: true, interrupt: false }
+                { duration: 2.5, speak: true, interrupt: false }
               );
             }
           } else {
@@ -3478,7 +3600,7 @@ export function initWizardChess(engineCallbacks = {}) {
                 piece,
                 'taunt',
                 pickPiecePhrase(piece.type, 'tauntEnemy'),
-                { duration: 2.0, speak: true, interrupt: false }
+                { duration: 2.5, speak: true, interrupt: false }
               );
             }
             if (!attackAnimStarted) {
@@ -4052,6 +4174,7 @@ export function initWizardChess(engineCallbacks = {}) {
     }
 
     function completeCurrentMoveImmediately() {
+      soundFX.stopSpeech();
       if (preMoveHighlightTask) {
         const mv = preMoveHighlightTask.move;
         const fromScriptFlag = Boolean(preMoveHighlightTask.fromScript);
@@ -4059,7 +4182,7 @@ export function initWizardChess(engineCallbacks = {}) {
         executeChessMove(mv.fromR, mv.fromC, mv.toR, mv.toC, { fromScript: fromScriptFlag });
       }
       let safety = 0;
-      while (activeMoveTweens.length > 0 && safety < 200) {
+      while (activeMoveTweens.length > 0 && safety < 240) {
         safety++;
         for (let i = activeMoveTweens.length - 1; i >= 0; i--) {
           const done = activeMoveTweens[i](0.05);

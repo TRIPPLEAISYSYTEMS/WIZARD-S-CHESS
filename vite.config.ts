@@ -8,8 +8,24 @@ export default defineConfig(() => {
     server: {
       port: 3000,
       host: '0.0.0.0',
+      hmr: false,
+      ws: false,
     },
     plugins: [
+      {
+        name: 'disable-vite-hmr-websocket',
+        apply: 'serve',
+        enforce: 'post',
+        transform(code, id) {
+          if (id.includes('vite/dist/client/client.mjs')) {
+            return code.replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR WebSocket disabled */'
+            );
+          }
+          return null;
+        },
+      },
       react(),
       VitePWA({
         registerType: 'autoUpdate',

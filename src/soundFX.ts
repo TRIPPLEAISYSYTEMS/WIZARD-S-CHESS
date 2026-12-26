@@ -37,6 +37,10 @@ class WizardSoundFX {
   private reverbBuffer: AudioBuffer | null = null;
   private activeVoiceSource: AudioBufferSourceNode | null = null;
   private activeSpeechSeq = 0;
+  private isNeuralFetching = false;
+  private isUtteranceSpeaking = false;
+  private speechExpectedEndMs = 0;
+  private speechSafetyTimer: number | null = null;
 
   private enabled = true;
   private voicesEnabled = true;
@@ -91,6 +95,57 @@ class WizardSoundFX {
     };
   }
 
+  private clearSpeechTracking(releaseCooldown = false): void {
+    if (this.speechSafetyTimer !== null) {
+      if (typeof window !== 'undefined') window.clearTimeout(this.speechSafetyTimer);
+      this.speechSafetyTimer = null;
+    }
+    this.isNeuralFetching = false;
+    this.isUtteranceSpeaking = false;
+    this.speechExpectedEndMs = 0;
+    if (releaseCooldown) {
+      this.lastGlobalSpeakMs = 0;
+    }
+  }
+
+  private scheduleSpeechSafetyTimeout(seq: number, durationMs: number): void {
+    if (this.speechSafetyTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.speechSafetyTimer);
+    }
+    if (typeof window === 'undefined') return;
+    this.speechSafetyTimer = window.setTimeout(() => {
+      if (seq === this.activeSpeechSeq) {
+        this.clearSpeechTracking(true);
+        this.releaseSfxDuck();
+      }
+    }, Math.max(250, durationMs));
+  }
+
+  private estimateSpeechDurationMs(text: string, rate = 1): number {
+    const words = Math.max(1, text.trim().split(/\s+/).length);
+    const charMs = text.length * 76;
+    const wordMs = words * 330 + 360;
+    return Math.min(4800, Math.max(1100, Math.round(Math.max(charMs, wordMs) / Math.max(0.7, rate))));
+  }
+
+  isSpeechActive(): boolean {
+    if (!this.enabled || !this.voicesEnabled) return false;
+    const now = Date.now();
+    if (this.speechExpectedEndMs > 0 && now >= this.speechExpectedEndMs + 450) {
+      this.clearSpeechTracking(true);
+      return false;
+    }
+    if (this.isNeuralFetching) return true;
+    if (this.activeVoiceSource) return true;
+    if (this.isUtteranceSpeaking && now < this.speechExpectedEndMs + 250) return true;
+    return now < this.speechExpectedEndMs;
+  }
+
+  getRemainingSpeechMs(): number {
+    if (!this.isSpeechActive()) return 0;
+    return Math.max(0, this.speechExpectedEndMs - Date.now());
+  }
+
   stopSpeech(): void {
     this.activeSpeechSeq += 1;
     if (this.activeVoiceSource) {
@@ -102,6 +157,7 @@ class WizardSoundFX {
       }
       this.activeVoiceSource = null;
     }
+    this.clearSpeechTracking(true);
     this.releaseSfxDuck();
     try {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -305,10 +361,14 @@ class WizardSoundFX {
     buffer: AudioBuffer,
     pieceType: ChessPieceType,
     color: 'w' | 'b',
-    mood: DialogueMood
+    mood: DialogueMood,
+    seq: number
   ): void {
     const ctx = this.ensureContext();
-    if (!ctx || !this.voiceGain) return;
+    if (!ctx || !this.voiceGain) {
+      this.clearSpeechTracking(true);
+      return;
+    }
     const spec = PIECE_FORMANTS[pieceType] || PIECE_FORMANTS.pawn;
     const profile = getPieceVoiceProfile(pieceType);
 
@@ -357,11 +417,21 @@ class WizardSoundFX {
     highShelf.connect(dryGain).connect(this.voiceGain);
     highShelf.connect(convolver).connect(wetGain).connect(this.voiceGain);
 
-    this.duckSfxFor(buffer.duration / src.playbackRate.value);
+    const playDurSec = buffer.duration / src.playbackRate.value;
+    const playDurMs = Math.ceil(playDurSec * 1000) + 120;
+    this.isNeuralFetching = false;
+    this.isUtteranceSpeaking = false;
+    this.speechExpectedEndMs = Date.now() + playDurMs;
+    this.scheduleSpeechSafetyTimeout(seq, playDurMs + 260);
+
+    this.duckSfxFor(playDurSec);
     this.activeVoiceSource = src;
     src.onended = () => {
       if (this.activeVoiceSource === src) {
         this.activeVoiceSource = null;
+      }
+      if (seq === this.activeSpeechSeq) {
+        this.clearSpeechTracking(true);
       }
       this.releaseSfxDuck();
     };
@@ -500,10 +570,17 @@ class WizardSoundFX {
     pieceType: ChessPieceType,
     mood: DialogueMood,
     color: 'w' | 'b',
-    interrupt: boolean
+    interrupt: boolean,
+    seq: number
   ): void {
+    this.isNeuralFetching = false;
     this.playFormantVocalCue(pieceType, mood, color);
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      const cueMs = mood === 'beg' ? 420 : 280;
+      this.speechExpectedEndMs = Date.now() + cueMs;
+      this.scheduleSpeechSafetyTimeout(seq, cueMs);
+      return;
+    }
     try {
       const synth = window.speechSynthesis;
       if (interrupt || this.voiceDucking) {
@@ -527,11 +604,29 @@ class WizardSoundFX {
       utter.rate = Math.max(0.72, Math.min(1.45, prof.rate * moodRate));
       utter.volume = mood === 'fear' ? 0.72 : 0.94;
 
-      this.duckSfxFor(Math.min(3.0, Math.max(0.8, text.length * 0.055)));
-      utter.onend = () => this.releaseSfxDuck();
-      utter.onerror = () => this.releaseSfxDuck();
+      const estMs = this.estimateSpeechDurationMs(text, utter.rate);
+      this.isUtteranceSpeaking = true;
+      this.speechExpectedEndMs = Date.now() + estMs;
+      this.scheduleSpeechSafetyTimeout(seq, estMs + 350);
+
+      this.duckSfxFor(Math.min(3.2, Math.max(0.8, estMs / 1000)));
+      utter.onend = () => {
+        if (seq === this.activeSpeechSeq) {
+          this.clearSpeechTracking(true);
+        }
+        this.releaseSfxDuck();
+      };
+      utter.onerror = () => {
+        if (seq === this.activeSpeechSeq) {
+          this.clearSpeechTracking(true);
+        }
+        this.releaseSfxDuck();
+      };
       synth.speak(utter);
     } catch {
+      if (seq === this.activeSpeechSeq) {
+        this.clearSpeechTracking(true);
+      }
       this.releaseSfxDuck();
     }
   }
@@ -833,25 +928,27 @@ class WizardSoundFX {
     const shouldTryNeural = this.voiceEngine !== 'device' && this.neuralAvailable !== false;
 
     if (!shouldTryNeural) {
-      this.speakDeviceFallback(text, normalized, mood, color, interrupt);
+      this.speakDeviceFallback(text, normalized, mood, color, interrupt, seq);
       return;
     }
 
     const key = `${normalized}:${color}:${mood}:${text}`;
     const cachedBuf = this.audioCache.get(key);
     if (cachedBuf) {
-      this.playBufferThroughVocalChain(cachedBuf, normalized, color, mood);
+      this.playBufferThroughVocalChain(cachedBuf, normalized, color, mood, seq);
       return;
     }
 
     // Fetch neural WAV; if fast (<680ms) & still current, play it cleanly, otherwise use offline fallback
+    this.isNeuralFetching = true;
+    this.speechExpectedEndMs = nowMs + this.estimateSpeechDurationMs(text, 1);
     let settled = false;
     const fallbackTimer =
       this.voiceEngine === 'auto'
         ? window.setTimeout(() => {
             if (settled || seq !== this.activeSpeechSeq) return;
             settled = true;
-            this.speakDeviceFallback(text, normalized, mood, color, interrupt);
+            this.speakDeviceFallback(text, normalized, mood, color, interrupt, seq);
           }, 680)
         : null;
 
@@ -859,11 +956,14 @@ class WizardSoundFX {
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
       if (settled || seq !== this.activeSpeechSeq) return;
       settled = true;
+      this.isNeuralFetching = false;
 
       if (buf) {
-        this.playBufferThroughVocalChain(buf, normalized, color, mood);
+        this.playBufferThroughVocalChain(buf, normalized, color, mood, seq);
       } else if (this.voiceEngine === 'auto') {
-        this.speakDeviceFallback(text, normalized, mood, color, interrupt);
+        this.speakDeviceFallback(text, normalized, mood, color, interrupt, seq);
+      } else {
+        this.clearSpeechTracking(true);
       }
     });
   }

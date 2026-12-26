@@ -90,7 +90,7 @@ define(['./workbox-fdf26176'], (function (workbox) { 'use strict';
     "revision": "74f56d67e18a87b7b19d9619d43f1ade"
   }, {
     "url": "index.html",
-    "revision": "40d67cea8cd3359c75212dc6e6e470d1"
+    "revision": "1ffa5476b2e84bb9bec952e15a0b3698"
   }, {
     "url": "icon.svg",
     "revision": "4dffde3599d2a1f6938aa534b276e7ae"
@@ -107,10 +107,10 @@ define(['./workbox-fdf26176'], (function (workbox) { 'use strict';
     "url": "assets/wizard-chess-emblem.png",
     "revision": null
   }, {
-    "url": "assets/index-CuC5CD8a.js",
+    "url": "assets/index-Bv3-NMec.css",
     "revision": null
   }, {
-    "url": "assets/index-Bv3-NMec.css",
+    "url": "assets/index-BjrmrJoq.js",
     "revision": null
   }, {
     "url": "assets/glb/rook_white.glb.gz.b64",
