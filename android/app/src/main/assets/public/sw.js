@@ -90,7 +90,7 @@ define(['./workbox-fdf26176'], (function (workbox) { 'use strict';
     "revision": "74f56d67e18a87b7b19d9619d43f1ade"
   }, {
     "url": "index.html",
-    "revision": "1ffa5476b2e84bb9bec952e15a0b3698"
+    "revision": "af79fc4864689e4a106e41533e6ec636"
   }, {
     "url": "icon.svg",
     "revision": "4dffde3599d2a1f6938aa534b276e7ae"
@@ -107,10 +107,64 @@ define(['./workbox-fdf26176'], (function (workbox) { 'use strict';
     "url": "assets/wizard-chess-emblem.png",
     "revision": null
   }, {
-    "url": "assets/index-Bv3-NMec.css",
+    "url": "assets/index-gbSP8QrH.js",
     "revision": null
   }, {
-    "url": "assets/index-BjrmrJoq.js",
+    "url": "assets/index-C_hywg36.css",
+    "revision": null
+  }, {
+    "url": "assets/voices/rook_taunt_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/rook_fear_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/rook_beg_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/queen_taunt_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/queen_fear_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/queen_cheer_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/queen_beg_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/pawn_taunt_1.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/pawn_taunt_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/pawn_fear_1.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/pawn_fear_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/pawn_beg_1.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/pawn_beg_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/knight_taunt_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/knight_fear_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/knight_cheer_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/king_fear_0.mp3",
+    "revision": null
+  }, {
+    "url": "assets/voices/king_cheer_0.mp3",
     "revision": null
   }, {
     "url": "assets/glb/rook_white.glb.gz.b64",

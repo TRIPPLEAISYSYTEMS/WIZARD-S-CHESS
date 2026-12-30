@@ -4,11 +4,13 @@ import {
   DEFAULT_SETTINGS,
   DuelCameraMode,
   GraphicsQuality,
+  LOCATION_PRESETS,
   PieceFinish,
   THEME_PRESETS,
   ThemeColors,
   WizardChessSettings,
 } from './chessSettings';
+import { getTotalUniquePhraseCount } from './pieceDialogue';
 import { ChessPieceType, getPieceVoiceProfile } from './pieceDialogue';
 import { soundFX, VoiceEngineMode } from './soundFX';
 import { PWAInstallButton } from './usePWAInstall';
@@ -216,7 +218,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {activeTab === 'theme' && (
             <div className="settings-section">
               <div className="settings-section-head">
-                <h3>Curated Cathedral Themes</h3>
+                <h3>3D Arena Locations (6 Worlds)</h3>
+                <span className="settings-meta-note">Instant swap · Zero reload</span>
+              </div>
+
+              <div className="location-grid">
+                {LOCATION_PRESETS.map((loc) => {
+                  const active = settings.locationId === loc.id;
+                  return (
+                    <button
+                      key={loc.id}
+                      type="button"
+                      className={`location-card ${active ? 'active' : ''}`}
+                      onClick={() => onUpdateSettings({ locationId: loc.id })}
+                    >
+                      <div
+                        className="location-swatch"
+                        style={{
+                          background: `linear-gradient(180deg, ${loc.skyTop}, ${loc.skyBottom})`,
+                          borderColor: loc.accentColor,
+                        }}
+                        aria-hidden="true"
+                      />
+                      <div className="location-copy">
+                        <span className="location-name">{loc.name}</span>
+                        <span className="location-sub">{loc.subtitle}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="settings-divider" />
+
+              <div className="settings-section-head">
+                <h3>Curated Piece &amp; Board Themes</h3>
                 <button type="button" className="settings-text-btn" onClick={resetTheme}>
                   Reset Default
                 </button>
@@ -536,9 +572,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div>
                     <div className="app-control-title">Voice Engine</div>
                     <div className="app-control-desc">
-                      {voiceStatus.neuralAvailable
-                        ? `Studio AI Voices ready (${voiceStatus.cachedCount} cached) with offline formant bank`
-                        : 'Offline Multi-Voice + Procedural Formant Bank active'}
+                      {voiceStatus.bundledCount} bundled studio MP3s · {getTotalUniquePhraseCount().toLocaleString()} unique phrases
+                      {voiceStatus.neuralAvailable ? ` · Live AI ready` : ' · Offline Ready'}
                     </div>
                   </div>
                   <div className="segmented-control">

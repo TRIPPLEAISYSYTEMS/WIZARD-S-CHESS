@@ -3,6 +3,91 @@ import type { VoiceEngineMode } from './soundFX';
 export type PieceFinish = 'stone' | 'marble' | 'metallic';
 export type GraphicsQuality = 'high' | 'balanced' | 'performance' | 'battery_saver';
 export type DuelCameraMode = 'cinematic' | 'subtle' | 'off';
+export type LocationId =
+  | 'cathedral'
+  | 'moon'
+  | 'battlefield'
+  | 'ocean'
+  | 'desert'
+  | 'other_realm';
+
+export interface LocationPreset {
+  id: LocationId;
+  name: string;
+  subtitle: string;
+  skyTop: string;
+  skyBottom: string;
+  fogColor: string;
+  accentColor: string;
+  tag: string;
+}
+
+export const LOCATION_PRESETS: LocationPreset[] = [
+  {
+    id: 'cathedral',
+    name: 'Gothic Cathedral',
+    subtitle: 'Vaulted arches, rose window & twin braziers',
+    skyTop: '#0b1020',
+    skyBottom: '#1c1824',
+    fogColor: '#0b0e18',
+    accentColor: '#d4af37',
+    tag: 'Sanctum',
+  },
+  {
+    id: 'moon',
+    name: 'Lunar Mare',
+    subtitle: 'Cratered regolith, monoliths & Earth in starfield',
+    skyTop: '#02040a',
+    skyBottom: '#101829',
+    fogColor: '#090d16',
+    accentColor: '#8ec5ff',
+    tag: 'Low-G',
+  },
+  {
+    id: 'battlefield',
+    name: 'Siege Battlefield',
+    subtitle: 'Ruined bastions, war banners, catapults & ash',
+    skyTop: '#1f1010',
+    skyBottom: '#4b2316',
+    fogColor: '#26130e',
+    accentColor: '#f58442',
+    tag: 'Dusk War',
+  },
+  {
+    id: 'ocean',
+    name: 'Open Ocean',
+    subtitle: 'Animated rolling waves, stone sea altar & beacons',
+    skyTop: '#071b2b',
+    skyBottom: '#16465c',
+    fogColor: '#0e2d3d',
+    accentColor: '#63d7eb',
+    tag: 'Tides',
+  },
+  {
+    id: 'desert',
+    name: 'Desert Dunes',
+    subtitle: 'Golden sand ridges, obelisks & sunset haze',
+    skyTop: '#2e1d26',
+    skyBottom: '#c97b3a',
+    fogColor: '#6b4228',
+    accentColor: '#f0b84d',
+    tag: 'Sands',
+  },
+  {
+    id: 'other_realm',
+    name: 'Astral Realm',
+    subtitle: 'Floating obsidian shards, portals & roaming beasts',
+    skyTop: '#110621',
+    skyBottom: '#31144d',
+    fogColor: '#1a0a2d',
+    accentColor: '#c084fc',
+    tag: 'Creatures',
+  },
+];
+
+export function getLocationById(id: string | undefined): LocationPreset {
+  return LOCATION_PRESETS.find((loc) => loc.id === id) || LOCATION_PRESETS[0];
+}
 
 export interface AILevelConfig {
   id: number;
@@ -43,6 +128,7 @@ export interface WizardChessSettings {
   aiLevelId: number;
   aiMoveDelayMs: number;
   themePresetId: string;
+  locationId: LocationId;
   colors: ThemeColors;
   graphicsQuality: GraphicsQuality;
   soundEnabled: boolean;
@@ -314,6 +400,7 @@ export const DEFAULT_SETTINGS: WizardChessSettings = {
   aiLevelId: 5,
   aiMoveDelayMs: 550,
   themePresetId: 'gothic-sanctum',
+  locationId: 'cathedral',
   colors: { ...THEME_PRESETS[0].colors },
   graphicsQuality: getDefaultGraphicsQuality(),
   soundEnabled: true,
@@ -352,6 +439,7 @@ export function loadWizardSettings(): WizardChessSettings {
       aiLevelId: aiLevel.id,
       aiMoveDelayMs: Math.max(0, Math.min(2000, Math.round(rawDelay))),
       themePresetId: parsed.themePresetId || DEFAULT_SETTINGS.themePresetId,
+      locationId: getLocationById(parsed.locationId).id,
       colors: {
         ...baseColors,
         ...(parsed.colors || {}),

@@ -111,3 +111,54 @@ test('Voice bar requests mic lazily and GitHub Actions separates Debug from Sign
   assert.ok(workflowSrc.includes('build-debug-apk:'), 'Missing separated debug APK job');
   assert.ok(workflowSrc.includes('build-signed-release-apk:'), 'Missing secret-backed signed release APK job');
 });
+
+test('1,000+ unique piece phrases, 18 bundled MP3 voice clips, 6 scene locations, and multiplayer transports', async () => {
+  const { PIECE_PHRASES, getTotalUniquePhraseCount } = await import('../src/pieceDialogue.ts');
+  const seen = new Set();
+  let total = 0;
+  for (const [piece, bank] of Object.entries(PIECE_PHRASES)) {
+    for (const [mood, list] of Object.entries(bank)) {
+      for (const line of list) {
+        total += 1;
+        assert.ok(!seen.has(line), `Duplicate phrase found in ${piece}.${mood}: ${line}`);
+        seen.add(line);
+      }
+    }
+  }
+  assert.ok(total >= 1000, `Expected at least 1,000 phrases, got ${total}`);
+  assert.equal(getTotalUniquePhraseCount(), total, 'Unique phrase count mismatch');
+
+  // Verify all 18 bundled MP3 recordings exist on disk and are non-empty
+  const voiceDir = path.join(ROOT, 'public/assets/voices');
+  const mp3Files = fs.readdirSync(voiceDir).filter((f) => f.endsWith('.mp3'));
+  assert.ok(mp3Files.length >= 18, `Expected >= 18 bundled MP3s, found ${mp3Files.length}`);
+  const manifestSrc = fs.readFileSync(path.join(ROOT, 'src/voiceBankManifest.ts'), 'utf-8');
+  for (const f of mp3Files) {
+    assert.ok(manifestSrc.includes(f), `Voice file ${f} missing from voiceBankManifest.ts`);
+    assert.ok(fs.statSync(path.join(voiceDir, f)).size > 2000, `Voice file ${f} is unexpectedly small`);
+  }
+
+  // Verify 6 scene locations: original sculpted Cathedral GLB + 5 rich PBR alternate arenas
+  const settingsSrc = fs.readFileSync(path.join(ROOT, 'src/chessSettings.ts'), 'utf-8');
+  const fastSceneSrc = fs.readFileSync(path.join(ROOT, 'src/fastGothicScene.ts'), 'utf-8');
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'src/wizardChessEngine.js'), 'utf-8');
+  assert.ok(settingsSrc.includes("id: 'cathedral'"), 'Missing location preset cathedral in chessSettings.ts');
+  assert.ok(engineSrc.includes('option8_cathedral.glb.gz.b64'), 'Missing original Cathedral GLB loader in wizardChessEngine.js');
+  assert.ok(!engineSrc.includes('altWorld.root.scale.setScalar(0.32)'), 'altWorld should be mounted at true 1:1 Cathedral scale');
+  for (const loc of ['moon', 'battlefield', 'ocean', 'desert', 'other_realm']) {
+    assert.ok(settingsSrc.includes(`id: '${loc}'`), `Missing location preset ${loc} in chessSettings.ts`);
+    assert.ok(fastSceneSrc.includes(`${loc}:`), `Missing scene builder ${loc} in fastGothicScene.ts`);
+  }
+  assert.ok(fastSceneSrc.includes('createOtherRealmCreatures'), 'Missing roaming creatures in Other Realm');
+
+  // Verify Local Wi-Fi WebSocket server, P2P manager & native Android Bluetooth plugin
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'server.ts'), 'utf-8');
+  assert.ok(serverSrc.includes("path: '/api/ws'"), 'Missing /api/ws WebSocket endpoint in server.ts');
+  assert.ok(serverSrc.includes('/api/network/info'), 'Missing /api/network/info endpoint in server.ts');
+  assert.ok(fs.existsSync(path.join(ROOT, 'android/app/src/main/java/com/wizardchess/sanctum/BluetoothChessPlugin.java')), 'Missing native Android BluetoothChessPlugin.java');
+  const manifestXml = fs.readFileSync(path.join(ROOT, 'android/app/src/main/AndroidManifest.xml'), 'utf-8');
+  assert.ok(manifestXml.includes('BLUETOOTH_CONNECT'), 'Missing BLUETOOTH_CONNECT permission');
+  assert.ok(manifestXml.includes('BLUETOOTH_SCAN'), 'Missing BLUETOOTH_SCAN permission');
+  const mainActivity = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/com/wizardchess/sanctum/MainActivity.java'), 'utf-8');
+  assert.ok(mainActivity.includes('registerPlugin(BluetoothChessPlugin.class)'), 'BluetoothChessPlugin not registered in MainActivity');
+});

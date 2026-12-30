@@ -3,11 +3,20 @@ import { initWizardChess } from './wizardChessEngine.js';
 import {
   AI_LEVELS,
   getAILevelById,
+  getLocationById,
   loadWizardSettings,
+  LOCATION_PRESETS,
+  LocationId,
   THEME_PRESETS,
   WizardChessSettings,
 } from './chessSettings';
 import { SettingsModal } from './SettingsModal';
+import { MultiplayerModal } from './MultiplayerModal';
+import {
+  multiplayerManager,
+  MultiplayerMovePayload,
+  MultiplayerStatus,
+} from './multiplayerManager';
 import { OfflineIndicator, PWAInstallButton } from './usePWAInstall';
 import { PendingVoiceMove, VoiceCommandBar } from './VoiceCommandBar';
 import { HistoryMoveEntry, MoveHistoryDrawer } from './MoveHistoryDrawer';
@@ -30,9 +39,16 @@ type WizardWindow = Window & {
     toggleUI?: (force?: boolean) => void;
     applySettings?: (patch: Partial<WizardChessSettings>) => WizardChessSettings;
     getSettings?: () => WizardChessSettings;
+    setLocation?: (id: LocationId) => LocationId;
     setMenuMode?: (paused: boolean) => void;
     setSinglePlayerSide?: (color: 'w' | 'b') => void;
     resetChessBoard?: (orientCamera?: boolean, preserveScript?: boolean) => void;
+    executeRemoteMove?: (mv: MultiplayerMovePayload) => boolean;
+    setMultiplayerState?: (st: {
+      active: boolean;
+      localColor: 'w' | 'b' | null;
+      roomCode: string | null;
+    }) => void;
     executeVoiceCommand?: (transcript: string) => ParsedVoiceOutcome;
     confirmPendingVoiceMove?: () => ParsedVoiceOutcome;
     cancelPendingVoiceMove?: () => ParsedVoiceOutcome;
@@ -55,6 +71,8 @@ export default function App() {
 
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [multiplayerOpen, setMultiplayerOpen] = useState(false);
+  const [mpStatus, setMpStatus] = useState<MultiplayerStatus>(() => multiplayerManager.getStatus());
   const [voiceBarOpen, setVoiceBarOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [settings, setSettings] = useState<WizardChessSettings>(() => loadWizardSettings());
@@ -69,10 +87,28 @@ export default function App() {
   });
 
   useEffect(() => {
+    const unsub = multiplayerManager.subscribe((st) => {
+      setMpStatus(st);
+      const win = window as unknown as WizardWindow;
+      win.wizardChess?.setMultiplayerState?.({
+        active: st.connected,
+        localColor: st.localColor,
+        roomCode: st.roomCode,
+      });
+    });
+    return () => {
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
     if (initializedRef.current) return;
     initializedRef.current = true;
     initWizardChess({
       onOpenSettings: () => setSettingsOpen(true),
+      onLocalMove: (mv: MultiplayerMovePayload) => {
+        multiplayerManager.sendMove(mv);
+      },
       onHistoryChange: (payload: HistoryPayload) => {
         setHistoryState(payload);
         if (payload.playerColor === 'w' || payload.playerColor === 'b') {
@@ -80,6 +116,16 @@ export default function App() {
         }
       },
     });
+    multiplayerManager.bindEngineHandlers(
+      (mv) => {
+        const win = window as unknown as WizardWindow;
+        win.wizardChess?.executeRemoteMove?.(mv);
+      },
+      () => {
+        const win = window as unknown as WizardWindow;
+        win.wizardChess?.resetChessBoard?.(false);
+      }
+    );
     const win = window as unknown as WizardWindow;
     win.wizardChess?.setMenuMode?.(gameStage !== 'playing');
   }, []);
@@ -211,6 +257,7 @@ export default function App() {
 
   const activeLevel = getAILevelById(settings.aiLevelId);
   const draftLevel = getAILevelById(draftLevelId);
+  const activeLocation = getLocationById(settings.locationId);
   const activeTheme =
     THEME_PRESETS.find((t) => t.id === settings.themePresetId)?.name || 'Custom Sanctuary';
   const canResumeMatch =
@@ -246,9 +293,22 @@ export default function App() {
               className="menu-hero-logo"
             />
             <p className="menu-meta-line">
-              Stage {String(activeLevel.id).padStart(2, '0')} · {activeLevel.name} ({activeLevel.elo} ELO) ·{' '}
+              {activeLocation.name} · {activeLevel.name} ({activeLevel.elo} ELO) ·{' '}
               {selectedSide === 'w' ? 'White' : 'Black'} · {activeTheme}
             </p>
+
+            <div className="menu-location-strip" role="group" aria-label="Choose Arena Location">
+              {LOCATION_PRESETS.map((loc) => (
+                <button
+                  key={loc.id}
+                  type="button"
+                  className={settings.locationId === loc.id ? 'active' : ''}
+                  onClick={() => handleUpdateSettings({ locationId: loc.id })}
+                >
+                  {loc.name.replace('Gothic ', '').replace('Siege ', '').replace('Open ', '')}
+                </button>
+              ))}
+            </div>
 
             <div className="menu-side-picker" role="group" aria-label="Choose Side">
               <button
@@ -301,6 +361,15 @@ export default function App() {
               <button
                 type="button"
                 className="stage-btn"
+                id="btn-menu-multiplayer"
+                onClick={() => setMultiplayerOpen(true)}
+              >
+                Wi-Fi &amp; Bluetooth Multiplayer
+              </button>
+
+              <button
+                type="button"
+                className="stage-btn"
                 id="btn-menu-levels"
                 onClick={openLevelsStage}
               >
@@ -313,7 +382,7 @@ export default function App() {
                 id="btn-menu-settings"
                 onClick={() => setSettingsOpen(true)}
               >
-                Settings &amp; Themes
+                Settings, Worlds &amp; Themes
               </button>
 
               <div className="menu-install-slot">
@@ -612,6 +681,19 @@ export default function App() {
 
           <button
             type="button"
+            className={`hud-btn ${mpStatus.connected ? 'active' : ''}`}
+            id="btn-multiplayer"
+            title="Local Wi-Fi, Hotspot P2P & Bluetooth Multiplayer"
+            onClick={() => {
+              setMobileSheetOpen(false);
+              setMultiplayerOpen(true);
+            }}
+          >
+            {mpStatus.connected ? 'Live Peer' : 'Play Friend'}
+          </button>
+
+          <button
+            type="button"
             className="hud-btn"
             id="btn-levels-nav"
             title="Switch Stage / AI Tier (1–10)"
@@ -731,6 +813,20 @@ export default function App() {
         settings={settings}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={handleUpdateSettings}
+      />
+
+      <MultiplayerModal
+        open={multiplayerOpen}
+        status={mpStatus}
+        onClose={() => setMultiplayerOpen(false)}
+        onMatchReady={(color) => {
+          setSelectedSide(color);
+          setHasEnteredMatch(true);
+          setGameStage('playing');
+          const win = window as unknown as WizardWindow;
+          win.wizardChess?.setSinglePlayerSide?.(color);
+          win.wizardChess?.setMenuMode?.(false);
+        }}
       />
 
       <OfflineIndicator />

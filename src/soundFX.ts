@@ -5,6 +5,13 @@ import {
   getPieceVoiceProfile,
   pickPiecePhrase,
 } from './pieceDialogue';
+import {
+  BUNDLED_VOICE_COUNT,
+  findBundledVoiceClipByText,
+  listAllBundledVoiceUrls,
+  pickBundledVoiceClip,
+  pickExactBundledVoiceClip,
+} from './voiceBankManifest';
 
 export type VoiceEngineMode = 'auto' | 'neural' | 'device';
 
@@ -50,6 +57,9 @@ class WizardSoundFX {
   private lastVoiceError: string | null = null;
 
   private audioCache = new Map<string, AudioBuffer>();
+  private bundledBufferCache = new Map<string, AudioBuffer>();
+  private bundledPreloadPromise: Promise<void> | null = null;
+  private activeHtmlAudio: HTMLAudioElement | null = null;
   private inFlightTTS = new Map<string, Promise<AudioBuffer | null>>();
   private lastSpokenByPiece = new Map<string, number>();
   private lastGlobalSpeakMs = 0;
@@ -85,14 +95,159 @@ class WizardSoundFX {
     mode: VoiceEngineMode;
     neuralAvailable: boolean | null;
     cachedCount: number;
+    bundledCount: number;
     lastError: string | null;
   } {
     return {
       mode: this.voiceEngine,
       neuralAvailable: this.neuralAvailable,
-      cachedCount: this.audioCache.size,
+      cachedCount: this.audioCache.size + this.bundledBufferCache.size,
+      bundledCount: BUNDLED_VOICE_COUNT,
       lastError: this.lastVoiceError,
     };
+  }
+
+  /**
+   * Unlocks Web Audio on first user gesture and lazily pre-loads all bundled MP3 voice recordings
+   * into memory so Android WebViews play instant audible character voices offline.
+   */
+  unlockAudio(): void {
+    this.ensureContext();
+    void this.preloadBundledVoices();
+  }
+
+  preloadBundledVoices(): Promise<void> {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') {
+      return Promise.resolve();
+    }
+    if (this.bundledPreloadPromise) return this.bundledPreloadPromise;
+    const urls = listAllBundledVoiceUrls();
+    this.bundledPreloadPromise = (async () => {
+      await Promise.all(
+        urls.map(async (url) => {
+          if (this.bundledBufferCache.has(url)) return;
+          try {
+            const res = await fetch(url);
+            if (!res.ok) return;
+            const raw = await res.arrayBuffer();
+            const ctx = this.ensureContext();
+            if (!ctx) return;
+            const decoded = await ctx.decodeAudioData(raw.slice(0));
+            this.bundledBufferCache.set(url, decoded);
+          } catch {
+            // HTMLAudioElement fallback handles decode/gesture restrictions later
+          }
+        })
+      );
+    })();
+    return this.bundledPreloadPromise;
+  }
+
+  /**
+   * Picks a dialogue line that prefers an exact pre-recorded MP3 clip when available
+   * on offline/Android sessions, while still drawing freely from all 1,008 unique phrases.
+   */
+  pickDialogueLine(
+    pieceType: string,
+    mood: DialogueMood,
+    category: 'fearTargeted' | 'begAndScream' | 'tauntEnemy' | 'cheerAlly'
+  ): string {
+    const isMobile =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+    const exactClip = pickExactBundledVoiceClip(pieceType, mood);
+    if (exactClip && (isMobile || this.neuralAvailable === false) && Math.random() < 0.65) {
+      return exactClip.text;
+    }
+    return pickPiecePhrase(pieceType, category);
+  }
+
+  private playBundledUrlWithFallback(
+    url: string,
+    pieceType: ChessPieceType,
+    color: 'w' | 'b',
+    mood: DialogueMood,
+    seq: number
+  ): boolean {
+    const cached = this.bundledBufferCache.get(url);
+    if (cached && this.ctx && this.ctx.state !== 'suspended') {
+      this.playBufferThroughVocalChain(cached, pieceType, color, mood, seq);
+      return true;
+    }
+    // Kick off WebAudio decode in background for next playback
+    if (!cached && typeof fetch === 'function') {
+      fetch(url)
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((ab) => {
+          if (!ab) return null;
+          const ctx = this.ensureContext();
+          if (!ctx) return null;
+          return ctx.decodeAudioData(ab.slice(0));
+        })
+        .then((buf) => {
+          if (buf) this.bundledBufferCache.set(url, buf);
+        })
+        .catch(() => {});
+    }
+    // Reliable HTMLAudioElement fallback works immediately on Android WebViews without decode lag
+    if (typeof Audio === 'undefined') return false;
+    try {
+      if (this.activeHtmlAudio) {
+        this.activeHtmlAudio.pause();
+        this.activeHtmlAudio = null;
+      }
+      const el = new Audio(url);
+      el.preload = 'auto';
+      // Distinct per-piece + White/Black playback cadence so every character feels unique
+      const piecePitch: Record<ChessPieceType, number> = {
+        king: 0.88,
+        queen: 1.03,
+        rook: 0.82,
+        bishop: 0.94,
+        knight: 1.05,
+        pawn: 1.12,
+      };
+      const baseRate = piecePitch[pieceType] ?? 1.0;
+      const sideShift = color === 'b' ? 0.94 : 1.02;
+      el.playbackRate = Math.max(0.72, Math.min(1.32, baseRate * sideShift));
+      el.volume = mood === 'fear' ? 0.85 : 1.0;
+
+      const estMs = 1900;
+      this.isNeuralFetching = false;
+      this.isUtteranceSpeaking = true;
+      this.speechExpectedEndMs = Date.now() + estMs;
+      this.scheduleSpeechSafetyTimeout(seq, estMs + 900);
+      this.duckSfxFor(1.9);
+      this.activeHtmlAudio = el;
+
+      el.onloadedmetadata = () => {
+        if (seq !== this.activeSpeechSeq || !Number.isFinite(el.duration) || el.duration <= 0) return;
+        const realMs = Math.ceil((el.duration / el.playbackRate) * 1000) + 140;
+        this.speechExpectedEndMs = Date.now() + realMs;
+        this.scheduleSpeechSafetyTimeout(seq, realMs + 320);
+        this.duckSfxFor(realMs / 1000);
+      };
+      el.onended = () => {
+        if (this.activeHtmlAudio === el) this.activeHtmlAudio = null;
+        if (seq === this.activeSpeechSeq) this.clearSpeechTracking(true);
+        this.releaseSfxDuck();
+      };
+      el.onerror = () => {
+        if (this.activeHtmlAudio === el) this.activeHtmlAudio = null;
+        if (seq === this.activeSpeechSeq) this.clearSpeechTracking(true);
+        this.releaseSfxDuck();
+      };
+      const p = el.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          if (this.activeHtmlAudio === el) this.activeHtmlAudio = null;
+          this.playFormantVocalCue(pieceType, mood, color);
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private clearSpeechTracking(releaseCooldown = false): void {
@@ -156,6 +311,15 @@ class WizardSoundFX {
         // Ignore already-stopped AudioBufferSourceNode
       }
       this.activeVoiceSource = null;
+    }
+    if (this.activeHtmlAudio) {
+      try {
+        this.activeHtmlAudio.pause();
+        this.activeHtmlAudio.currentTime = 0;
+      } catch {
+        // Ignore media pause error
+      }
+      this.activeHtmlAudio = null;
     }
     this.clearSpeechTracking(true);
     this.releaseSfxDuck();
@@ -574,13 +738,34 @@ class WizardSoundFX {
     seq: number
   ): void {
     this.isNeuralFetching = false;
-    this.playFormantVocalCue(pieceType, mood, color);
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      const cueMs = mood === 'beg' ? 420 : 280;
+
+    // 1. Always play an exact bundled MP3 studio recording if the text matches one!
+    const exactBundled = findBundledVoiceClipByText(pieceType, mood, text);
+    if (exactBundled && this.playBundledUrlWithFallback(exactBundled.url, pieceType, color, mood, seq)) {
+      return;
+    }
+
+    // 2. If device speechSynthesis has real voices installed, speak the exact expanded phrase
+    //    using each piece's unique voice persona (pitch/rate/voice hint) + subtle formant cue.
+    const availableVoices = this.ensureSpeechVoicesLoaded();
+    const hasDeviceSynth =
+      typeof window !== 'undefined' && 'speechSynthesis' in window && availableVoices.length > 0;
+
+    if (!hasDeviceSynth) {
+      // Android WebView / offline fallback with NO system TTS voices: play real bundled MP3 clip!
+      const nearest = pickBundledVoiceClip(pieceType, mood);
+      if (nearest && this.playBundledUrlWithFallback(nearest.url, pieceType, color, mood, seq)) {
+        return;
+      }
+      this.playFormantVocalCue(pieceType, mood, color);
+      const cueMs = mood === 'beg' ? 520 : 360;
       this.speechExpectedEndMs = Date.now() + cueMs;
       this.scheduleSpeechSafetyTimeout(seq, cueMs);
       return;
     }
+
+    // Play a short subtle piece vocal timbre cue under the spoken phrase
+    this.playFormantVocalCue(pieceType, mood, color);
     try {
       const synth = window.speechSynthesis;
       if (interrupt || this.voiceDucking) {
@@ -602,13 +787,17 @@ class WizardSoundFX {
 
       utter.pitch = Math.max(0.45, Math.min(1.85, prof.pitch + colorPitchShift + moodPitch));
       utter.rate = Math.max(0.72, Math.min(1.45, prof.rate * moodRate));
-      utter.volume = mood === 'fear' ? 0.72 : 0.94;
+      utter.volume = mood === 'fear' ? 0.78 : 0.96;
 
       const estMs = this.estimateSpeechDurationMs(text, utter.rate);
       this.isUtteranceSpeaking = true;
       this.speechExpectedEndMs = Date.now() + estMs;
       this.scheduleSpeechSafetyTimeout(seq, estMs + 350);
 
+      let synthStarted = false;
+      utter.onstart = () => {
+        synthStarted = true;
+      };
       this.duckSfxFor(Math.min(3.2, Math.max(0.8, estMs / 1000)));
       utter.onend = () => {
         if (seq === this.activeSpeechSeq) {
@@ -617,17 +806,33 @@ class WizardSoundFX {
         this.releaseSfxDuck();
       };
       utter.onerror = () => {
-        if (seq === this.activeSpeechSeq) {
-          this.clearSpeechTracking(true);
+        if (seq !== this.activeSpeechSeq) return;
+        const nearest = pickBundledVoiceClip(pieceType, mood);
+        if (nearest && this.playBundledUrlWithFallback(nearest.url, pieceType, color, mood, seq)) {
+          return;
         }
+        this.clearSpeechTracking(true);
         this.releaseSfxDuck();
       };
       synth.speak(utter);
+
+      // Guard against Android WebViews that swallow speechSynthesis silently without firing error
+      window.setTimeout(() => {
+        if (seq === this.activeSpeechSeq && !synthStarted && !synth.speaking) {
+          const nearest = pickBundledVoiceClip(pieceType, mood);
+          if (nearest) {
+            this.playBundledUrlWithFallback(nearest.url, pieceType, color, mood, seq);
+          }
+        }
+      }, 360);
     } catch {
       if (seq === this.activeSpeechSeq) {
-        this.clearSpeechTracking(true);
+        const nearest = pickBundledVoiceClip(pieceType, mood);
+        if (!nearest || !this.playBundledUrlWithFallback(nearest.url, pieceType, color, mood, seq)) {
+          this.clearSpeechTracking(true);
+          this.releaseSfxDuck();
+        }
       }
-      this.releaseSfxDuck();
     }
   }
 
@@ -925,6 +1130,15 @@ class WizardSoundFX {
     }
 
     const seq = ++this.activeSpeechSeq;
+
+    // Prioritize bundled studio MP3 recording immediately if exact text matches (instant, zero latency!)
+    const exactBundled = findBundledVoiceClipByText(normalized, mood, text);
+    if (exactBundled && this.voiceEngine !== 'neural') {
+      if (this.playBundledUrlWithFallback(exactBundled.url, normalized, color, mood, seq)) {
+        return;
+      }
+    }
+
     const shouldTryNeural = this.voiceEngine !== 'device' && this.neuralAvailable !== false;
 
     if (!shouldTryNeural) {
